@@ -1,0 +1,546 @@
+import type { ComparisonResult } from '../domain/comparison.ts';
+import {
+  CONTRACTS,
+  ENDPOINTS,
+  type PublicDataSnapshot,
+  type RateObservation,
+  type StandardShareAmount,
+} from '../domain/constants.ts';
+import { formatAaveRayApr, formatExactUnits } from '../domain/decimal.ts';
+import {
+  describeInferenceRisks,
+  type DisclosableFieldKey,
+  type ReviewerCopyPayload,
+  type ReviewerVerificationResult,
+} from '../domain/reviewer-copy.ts';
+import type { SampleDepositProofOutput } from '../services/deposit-proof.ts';
+import type { StealthPreviewState } from '../services/stealth-preview.ts';
+import type { OnChainVerifierCheckResult } from '../services/verifier-rpc.ts';
+
+export interface DrawersState {
+  readonly openDrawers: Record<'refresh' | 'proof' | 'stealth' | 'reviewer', boolean>;
+  readonly snapshot: PublicDataSnapshot;
+  readonly shareAmount: StandardShareAmount;
+  readonly observation: RateObservation;
+  readonly comparison: ComparisonResult;
+  readonly isStaleLive: boolean;
+  readonly refreshBusy: boolean;
+  readonly refreshStatus: string | null;
+  readonly refreshError: string | null;
+  readonly refreshWarnings: readonly string[];
+
+  readonly proofBusy: boolean;
+  readonly proofStage: string | null;
+  readonly proofError: string | null;
+  readonly proofOutput: SampleDepositProofOutput | null;
+  readonly verifierBusy: boolean;
+  readonly verifierResult: OnChainVerifierCheckResult | null;
+  readonly verifierError: string | null;
+
+  readonly stealthState: StealthPreviewState | null;
+
+  readonly selectedDisclosures: readonly DisclosableFieldKey[];
+  readonly reviewerPayload: ReviewerCopyPayload | null;
+  readonly reviewerStatus: string | null;
+  readonly verifyInputJson: string;
+  readonly verifyExpectedRoot: string;
+  readonly verifyResult: ReviewerVerificationResult | null;
+}
+
+export interface DrawersHandlers {
+  readonly onDrawerToggle: (key: 'refresh' | 'proof' | 'stealth' | 'reviewer', open: boolean) => void;
+  readonly onRefreshLive: () => void;
+  readonly onGenerateProof: () => void;
+  readonly onCheckProofOnChain: () => void;
+  readonly onGenerateStealth: () => void;
+  readonly onToggleDisclosureField: (field: DisclosableFieldKey, checked: boolean) => void;
+  readonly onBuildAndSaveReviewerCopy: () => void;
+  readonly onCopyReviewerJson: () => void;
+  readonly onVerifyInputChange: (jsonText: string, expectedRoot: string) => void;
+  readonly onRunOfflineVerifier: () => void;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  className?: string,
+  text?: string
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function chevronSvg(): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'summary-chevron');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', 'M3.5 5.75L8 10.25L12.5 5.75');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '2');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(path);
+  return svg;
+}
+
+function buildDrawer(
+  id: string,
+  title: string,
+  hint: string,
+  open: boolean,
+  onToggle: (isOpen: boolean) => void
+): { details: HTMLDetailsElement; body: HTMLDivElement } {
+  const details = el('details', 'tool-drawer');
+  details.id = id;
+  details.open = open;
+
+  const summary = el('summary', 'tool-summary');
+  summary.appendChild(chevronSvg());
+  summary.appendChild(el('span', undefined, title));
+  summary.appendChild(el('span', 'summary-hint', hint));
+  details.appendChild(summary);
+
+  const body = el('div', 'drawer-body');
+  details.appendChild(body);
+
+  details.addEventListener('toggle', () => {
+    onToggle(details.open);
+  });
+
+  return { details, body };
+}
+
+function appendKv(dl: HTMLDListElement, label: string, value: string, mono = false): void {
+  dl.appendChild(el('dt', undefined, label));
+  dl.appendChild(el('dd', mono ? 'code-value' : undefined, value));
+}
+
+export function renderDrawers(
+  mount: HTMLElement,
+  state: DrawersState,
+  handlers: DrawersHandlers
+): void {
+  mount.replaceChildren();
+
+  // 1. Refresh Public Data Drawer
+  {
+    const hint =
+      state.snapshot.source === 'live'
+        ? state.isStaleLive
+          ? 'Stale (>60s)'
+          : `Block ${state.snapshot.blockNumber.toString()}`
+        : 'Replay snapshot';
+    const { details, body } = buildDrawer(
+      'drawer-refresh',
+      'Refresh public data',
+      hint,
+      state.openDrawers.refresh,
+      (open) => handlers.onDrawerToggle('refresh', open)
+    );
+
+    const originText =
+      typeof window !== 'undefined' ? window.location.origin : 'local origin';
+    body.appendChild(
+      el(
+        'p',
+        'drawer-copy',
+        `Disclosure before network call: refreshing connects directly from ${originText} with credentials omitted and no referrer. Both 10 and 100 ppUSDT quotes are fetched together so your active share choice is not isolated.`
+      )
+    );
+
+    const list = el('ul', 'drawer-list');
+    list.appendChild(el('li', undefined, `BNB Chain RPC: ${ENDPOINTS.rpc} (pinned block hash checked before and after reads, dynamic PoolVault.depositVerifier())`));
+    list.appendChild(el('li', undefined, `ASP public API: ${ENDPOINTS.asp} (public key, entrypoints, association-set root, ppUSDT rate history first page)`));
+    list.appendChild(el('li', undefined, `Relayer public API: ${ENDPOINTS.relayer} (/v1/details/evm/56 and uncommitted commit=false swap quotes for 10 & 100 ppUSDT)`));
+    body.appendChild(list);
+
+    const actions = el('div', 'drawer-actions');
+    const fetchBtn = el(
+      'button',
+      'action-btn',
+      state.refreshBusy ? 'Fetching public data…' : 'Fetch live public data'
+    );
+    fetchBtn.id = 'btn-fetch-live';
+    fetchBtn.type = 'button';
+    fetchBtn.disabled = state.refreshBusy;
+    fetchBtn.addEventListener('click', handlers.onRefreshLive);
+    actions.appendChild(fetchBtn);
+    body.appendChild(actions);
+
+    if (state.refreshError) {
+      body.appendChild(el('div', 'status-block is-error', state.refreshError));
+    } else if (state.refreshStatus) {
+      body.appendChild(el('div', 'status-block', state.refreshStatus));
+    }
+
+    for (const warning of state.refreshWarnings) {
+      body.appendChild(el('div', 'status-block is-error', warning));
+    }
+
+    const dl = el('dl', 'kv-list');
+    appendKv(dl, 'Data mode', state.snapshot.source === 'live' ? (state.isStaleLive ? 'Live (stale >60s)' : 'Live (within 60s freshness)') : 'Dec 18 Replay');
+    appendKv(dl, 'Pinned block', `${state.snapshot.blockNumber.toString()} (${state.snapshot.blockTimestamp})`);
+    appendKv(dl, 'Block hash', state.snapshot.blockHash, true);
+    appendKv(dl, 'PoolVault.depositVerifier()', state.snapshot.depositVerifier, true);
+    appendKv(
+      dl,
+      'ASP root sync',
+      state.snapshot.aspRootsMatch
+        ? 'Registry matches ASP (No membership claim)'
+        : 'Mismatch (live verdict held)'
+    );
+    appendKv(
+      dl,
+      'Route checks',
+      `approvedZaps=${String(state.snapshot.zapApproved)}, swapsSupported=${String(state.snapshot.swapsSupported)}, routerInProcessors=${String(state.snapshot.routerInProcessors)}`
+    );
+    appendKv(
+      dl,
+      'Entrypoint quote(Q)',
+      `${formatExactUnits(state.snapshot.quotes[state.shareAmount].quoteUnderlyingNeeded, 18)} USDT`
+    );
+    if (state.snapshot.aaveSupplyRateRay !== null) {
+      const apr = formatAaveRayApr(state.snapshot.aaveSupplyRateRay);
+      appendKv(dl, apr.label, `${apr.percentDisplay} (exact ${apr.percentExact})`);
+    }
+    if (state.snapshot.rateHistoryPageOnly) {
+      appendKv(
+        dl,
+        'Rate history window',
+        `First page observations only (up to id ${state.snapshot.lastSyncedRateId}); not labeled as latest`
+      );
+    }
+    body.appendChild(dl);
+    mount.appendChild(details);
+  }
+
+  // 2. Verify Sample Deposit Proof Drawer
+  {
+    const hint = state.verifierResult
+      ? state.verifierResult.validProofAccepted && !state.verifierResult.tamperedValueAccepted
+        ? 'Verifier: true / +1 false'
+        : 'Verifier checked'
+      : state.proofOutput?.localVerified
+        ? `Local verified (${state.proofOutput.durationMs} ms)`
+        : 'Same-origin Worker';
+
+    const { details, body } = buildDrawer(
+      'drawer-proof',
+      'Verify sample deposit proof',
+      hint,
+      state.openDrawers.proof,
+      (open) => handlers.onDrawerToggle('proof', open)
+    );
+
+    body.appendChild(
+      el(
+        'p',
+        'drawer-copy',
+        `Generates a real Groth16 deposit proof for a fresh ephemeral ${state.shareAmount} ppUSDT example note inside a same-origin Web Worker (singleThread: true) using SHA-256-verified circuit artifacts and the official SDK ProofService.`
+      )
+    );
+
+    const actions = el('div', 'drawer-actions');
+    const proveBtn = el(
+      'button',
+      'action-btn',
+      state.proofBusy ? 'Generating Groth16 proof…' : 'Generate & verify sample proof'
+    );
+    proveBtn.id = 'btn-generate-proof';
+    proveBtn.type = 'button';
+    proveBtn.disabled = state.proofBusy;
+    proveBtn.addEventListener('click', handlers.onGenerateProof);
+    actions.appendChild(proveBtn);
+
+    if (state.proofOutput && state.proofOutput.localVerified) {
+      const checkChainBtn = el(
+        'button',
+        'secondary-btn',
+        state.verifierBusy ? 'Calling BNB verifier…' : 'Check public proof on BNB Chain'
+      );
+      checkChainBtn.id = 'btn-check-verifier';
+      checkChainBtn.type = 'button';
+      checkChainBtn.disabled = state.verifierBusy || state.proofBusy;
+      checkChainBtn.addEventListener('click', handlers.onCheckProofOnChain);
+      actions.appendChild(checkChainBtn);
+    }
+    body.appendChild(actions);
+
+    if (state.proofStage && state.proofBusy) {
+      body.appendChild(el('div', 'status-block', state.proofStage));
+    }
+    if (state.proofError) {
+      body.appendChild(el('div', 'status-block is-error', state.proofError));
+    }
+
+    if (state.proofOutput) {
+      const out = state.proofOutput;
+      const dl = el('dl', 'kv-list');
+      dl.id = 'proof-results-list';
+      appendKv(dl, 'Circuit SHA-256', 'deposit.wasm, groth16_pkey.zkey, groth16_vkey.json verified');
+      appendKv(dl, 'Local verifyDeposit', out.localVerified ? 'true (accepted)' : 'false');
+      appendKv(
+        dl,
+        'Local value + 1 control',
+        !out.tamperedLocalVerified ? 'false (tamper rejected)' : 'unexpected true'
+      );
+      appendKv(
+        dl,
+        'G2 order check',
+        out.doubleFlippedG2Rejected ? 'Double-flipped G2 rejected' : 'unexpected pass'
+      );
+      appendKv(dl, 'Proving time', `${out.durationMs} ms (single-thread Worker)`);
+      appendKv(dl, 'Public tokenId', out.tokenId, true);
+      appendKv(dl, 'Public value (atomic)', out.valueAtomic, true);
+      appendKv(dl, 'Public commitment', out.commitment, true);
+      appendKv(dl, 'Public context', out.context, true);
+      body.appendChild(dl);
+
+      body.appendChild(
+        el(
+          'p',
+          'drawer-copy',
+          `Before checking on-chain: clicking "Check public proof on BNB Chain" sends only the public proof coordinates and public signals above (plus standard network IP metadata) via read-only eth_call to ${state.snapshot.depositVerifier}. You can stop at local verification.`
+        )
+      );
+
+      if (state.verifierError) {
+        body.appendChild(el('div', 'status-block is-error', state.verifierError));
+      }
+      if (state.verifierResult) {
+        const vr = state.verifierResult;
+        const vBlock = el(
+          'div',
+          vr.validProofAccepted && !vr.tamperedValueAccepted
+            ? 'status-block'
+            : 'status-block is-error'
+        );
+        vBlock.id = 'verifier-result-box';
+        vBlock.textContent = `Live verifier · Example note (${vr.verifierAddress}): original proof = ${String(vr.validProofAccepted)}; value + 1 (${vr.tamperedValueAtomic}) = ${String(vr.tamperedValueAccepted)}. No transaction broadcast.`;
+        body.appendChild(vBlock);
+      }
+
+      if (out.unsignedYieldSummary) {
+        const u = out.unsignedYieldSummary;
+        body.appendChild(el('hr', 'sub-divider'));
+        body.appendChild(el('h3', 'sub-heading', 'Unsigned yield deposit summary (wallet-free)'));
+        const udl = el('dl', 'kv-list');
+        appendKv(udl, 'Target router', u.router, true);
+        appendKv(udl, 'Function', `${u.functionName} (round-trip re-decoded)`);
+        appendKv(udl, 'Shares (atomic)', u.sharesAtomic, true);
+        appendKv(udl, 'maxUnderlyingIn (atomic)', u.maxUnderlyingInAtomic, true);
+        body.appendChild(udl);
+        body.appendChild(el('p', 'drawer-copy', u.warning));
+      }
+    }
+
+    mount.appendChild(details);
+  }
+
+  // 3. Stealth Receive Preview Drawer
+  {
+    const { details, body } = buildDrawer(
+      'drawer-stealth',
+      'Stealth receive preview',
+      state.stealthState ? 'Ephemeral derived' : 'SCHEME_CANONICAL',
+      state.openDrawers.stealth,
+      (open) => handlers.onDrawerToggle('stealth', open)
+    );
+
+    body.appendChild(
+      el(
+        'p',
+        'drawer-copy',
+        'Derives a one-time receive address locally using @0xbow/privacy-pools-v2-sdk/stealth (SCHEME_CANONICAL) from a fresh ephemeral key pair so public recipient addresses are not reused.'
+      )
+    );
+
+    const actions = el('div', 'drawer-actions');
+    const stealthBtn = el(
+      'button',
+      'action-btn',
+      state.stealthState ? 'Rotate ephemeral key' : 'Generate stealth preview'
+    );
+    stealthBtn.id = 'btn-stealth-preview';
+    stealthBtn.type = 'button';
+    stealthBtn.addEventListener('click', handlers.onGenerateStealth);
+    actions.appendChild(stealthBtn);
+    body.appendChild(actions);
+
+    if (state.stealthState) {
+      const dl = el('dl', 'kv-list');
+      dl.id = 'stealth-results-list';
+      appendKv(dl, 'Scheme', `SCHEME_CANONICAL (${state.stealthState.schemeId})`);
+      appendKv(dl, 'One-time stealth address', state.stealthState.stealthAddress, true);
+      appendKv(dl, 'Ephemeral public key', state.stealthState.ephemeralPubKey, true);
+      appendKv(dl, 'View tag', state.stealthState.viewTagHex, true);
+      body.appendChild(dl);
+      body.appendChild(el('p', 'drawer-copy', state.stealthState.boundaryNote));
+    }
+
+    mount.appendChild(details);
+  }
+
+  // 4. Reviewer Copy & Offline Verifier Drawer
+  {
+    const { details, body } = buildDrawer(
+      'drawer-reviewer',
+      'Reviewer copy & offline verifier',
+      `${state.selectedDisclosures.length} of 7 fields`,
+      state.openDrawers.reviewer,
+      (open) => handlers.onDrawerToggle('reviewer', open)
+    );
+
+    body.appendChild(
+      el(
+        'p',
+        'drawer-copy',
+        'Select which fields to reveal in a salted SHA-256 8-leaf Merkle reviewer copy. Defaults to route and block only. Groth16 proof bytes are always excluded because their public signals expose share quantity.'
+      )
+    );
+
+    const fieldsMeta: readonly { key: DisclosableFieldKey; label: string }[] = [
+      { key: 'route', label: 'Route (chain & asset path)' },
+      { key: 'block', label: 'Block number & hash' },
+      { key: 'reference', label: 'Reference observation ID' },
+      { key: 'quantity', label: 'Share quantity' },
+      { key: 'fee', label: 'Relay fee estimate' },
+      { key: 'buffer', label: '30 bp swap buffer' },
+      { key: 'delta', label: 'Pre-swap USDT delta' },
+    ];
+
+    const grid = el('div', 'checkbox-grid');
+    for (const f of fieldsMeta) {
+      const label = el('label', 'checkbox-item');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.id = `chk-disclose-${f.key}`;
+      input.checked = state.selectedDisclosures.includes(f.key);
+      input.addEventListener('change', () => {
+        handlers.onToggleDisclosureField(f.key, input.checked);
+      });
+      label.appendChild(input);
+      label.appendChild(el('span', undefined, f.label));
+      grid.appendChild(label);
+    }
+    body.appendChild(grid);
+
+    const risks = describeInferenceRisks(state.selectedDisclosures);
+    const riskBlock = el('div', 'status-block');
+    riskBlock.textContent = risks.join(' ');
+    body.appendChild(riskBlock);
+
+    body.appendChild(
+      el(
+        'p',
+        'drawer-copy',
+        'Boundary before export: Clear wipes browser memory, workers, and object URLs, but cannot physically erase files already saved to disk, copied to the clipboard, or already sent over RPC.'
+      )
+    );
+
+    const actions = el('div', 'drawer-actions');
+    const saveBtn = el('button', 'action-btn', 'Save reviewer copy');
+    saveBtn.id = 'btn-save-reviewer-copy';
+    saveBtn.type = 'button';
+    saveBtn.disabled = state.selectedDisclosures.length === 0 || !state.comparison.ok;
+    saveBtn.addEventListener('click', handlers.onBuildAndSaveReviewerCopy);
+    actions.appendChild(saveBtn);
+
+    const copyBtn = el('button', 'secondary-btn', 'Copy JSON');
+    copyBtn.id = 'btn-copy-reviewer-json';
+    copyBtn.type = 'button';
+    copyBtn.disabled = !state.reviewerPayload;
+    copyBtn.addEventListener('click', handlers.onCopyReviewerJson);
+    actions.appendChild(copyBtn);
+    body.appendChild(actions);
+
+    if (state.reviewerStatus) {
+      body.appendChild(el('div', 'status-block', state.reviewerStatus));
+    }
+
+    if (state.reviewerPayload) {
+      const dl = el('dl', 'kv-list');
+      appendKv(dl, 'Merkle root', state.reviewerPayload.root, true);
+      appendKv(
+        dl,
+        'Disclosed fields',
+        state.reviewerPayload.disclosedFields.map((f) => f.key).join(', ')
+      );
+      appendKv(dl, 'Omitted fields', `${state.reviewerPayload.omittedFieldCount} excluded (0 salts exported)`);
+      body.appendChild(dl);
+    }
+
+    body.appendChild(el('hr', 'sub-divider'));
+    body.appendChild(el('h3', 'sub-heading', 'Offline reviewer verifier'));
+
+    const rootLabel = el('label', 'field-label', 'Expected shared Merkle root (optional)');
+    rootLabel.htmlFor = 'input-expected-root';
+    body.appendChild(rootLabel);
+    const rootInput = el('input', 'text-input');
+    rootInput.id = 'input-expected-root';
+    rootInput.type = 'text';
+    rootInput.autocomplete = 'off';
+    rootInput.value = state.verifyExpectedRoot;
+    rootInput.placeholder = '0x... (optional shared root)';
+    rootInput.addEventListener('input', () => {
+      handlers.onVerifyInputChange(jsonArea.value, rootInput.value);
+    });
+    body.appendChild(rootInput);
+
+    const jsonLabel = el('label', 'field-label', 'Reviewer copy JSON');
+    jsonLabel.htmlFor = 'textarea-reviewer-json';
+    body.appendChild(jsonLabel);
+    const jsonArea = el('textarea', 'json-textarea');
+    jsonArea.id = 'textarea-reviewer-json';
+    jsonArea.autocomplete = 'off';
+    jsonArea.value = state.verifyInputJson;
+    jsonArea.placeholder = 'Paste reviewer copy JSON to verify Merkle paths offline';
+    jsonArea.addEventListener('input', () => {
+      handlers.onVerifyInputChange(jsonArea.value, rootInput.value);
+    });
+    body.appendChild(jsonArea);
+
+    const verifyActions = el('div', 'drawer-actions');
+    const verifyBtn = el('button', 'secondary-btn', 'Verify JSON offline');
+    verifyBtn.id = 'btn-verify-reviewer-json';
+    verifyBtn.type = 'button';
+    verifyBtn.addEventListener('click', handlers.onRunOfflineVerifier);
+    verifyActions.appendChild(verifyBtn);
+    body.appendChild(verifyActions);
+
+    if (state.verifyResult) {
+      const vr = state.verifyResult;
+      const box = el('div', vr.valid ? 'status-block' : 'status-block is-error');
+      box.id = 'reviewer-verify-result';
+      box.textContent = vr.valid
+        ? `Verified offline (${vr.verifiedKeys.join(', ')}) against root ${vr.root}. Guarantees consistency with this root only; not an issuer signature or ASP approval.`
+        : `Verification failed: ${vr.errors.join(' ')}`;
+      body.appendChild(box);
+    }
+
+    mount.appendChild(details);
+  }
+}
+
+export function buildReviewerFieldsFromState(params: {
+  readonly snapshot: PublicDataSnapshot;
+  readonly observation: RateObservation;
+  readonly comparison: ComparisonResult;
+}) {
+  if (!params.comparison.ok) {
+    throw new Error('Cannot build reviewer copy without a valid comparison.');
+  }
+  return {
+    route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
+    block: `${params.snapshot.blockNumber.toString()} · ${params.snapshot.blockHash}`,
+    reference: `id=${params.observation.id} · ${params.observation.timestamp} · rate=${params.observation.exchangeRate.toString()}`,
+    quantity: params.comparison.quantityShares.toString(),
+    fee: params.comparison.relayFeeShares.toString(),
+    buffer: params.comparison.bufferShares.toString(),
+    delta: params.comparison.deltaUsdt.toString(),
+  };
+}

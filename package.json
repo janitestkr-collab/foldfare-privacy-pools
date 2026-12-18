@@ -1,0 +1,27 @@
+{
+  "name": "foldfare",
+  "version": "1.0.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build && node scripts/verify-bundle.mjs",
+    "preview": "vite preview --port 4173 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/unit/*.test.ts",
+    "smoke:live": "node scripts/smoke-live.ts",
+    "e2e:cdp": "node scripts/e2e-cdp.mjs"
+  },
+  "dependencies": {
+    "@0xbow/privacy-pools-v2-sdk": "1.1.0",
+    "assert": "2.1.0",
+    "buffer": "6.0.3",
+    "events": "3.3.0",
+    "process": "0.11.10"
+  },
+  "devDependencies": {
+    "typescript": "5.8.3",
+    "vite": "6.4.6"
+  }
+}
