@@ -1,9 +1,11 @@
+import type { ComparisonMode } from './comparison.ts';
 import {
   BNB_CHAIN_ID,
   CONTRACTS,
   FRESHNESS_WINDOW_MS,
   POOL_ID,
   RATE_HISTORY_PAGE_LIMIT,
+  type PublicDataSnapshot,
   type RateObservation,
 } from './constants.ts';
 
@@ -384,6 +386,158 @@ export function verifyUnsignedYieldPreview(params: {
   return ok();
 }
 
+export type SnapshotPresentationStatus = 'replay' | 'live' | 'expired' | 'held';
+
+export interface SnapshotPresentation {
+  readonly status: SnapshotPresentationStatus;
+  readonly comparisonMode: ComparisonMode;
+  readonly isFreshLive: boolean;
+  readonly isStaleLive: boolean;
+  readonly allowSwapVerdict: boolean;
+  readonly verdictLocked: boolean;
+  readonly verdictHeldReason: string | null;
+  readonly canSaveReviewerCopy: boolean;
+  readonly headerSuffix: string;
+  readonly receiptModeTag: string;
+  readonly drawerHint: string;
+  readonly dataModeLabel: string;
+}
+
+export function deriveSnapshotPresentation(params: {
+  readonly snapshot: PublicDataSnapshot;
+  readonly nowMs?: number;
+}): SnapshotPresentation {
+  const { snapshot } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const capabilities = assertRelayerCapabilities({
+    swapsSupported: snapshot.swapsSupported,
+    approvedZap: snapshot.zapApproved,
+    processors: snapshot.routerInProcessors ? [CONTRACTS.ppRouter] : [],
+    poolPaused: snapshot.poolPaused,
+    ppUsdtPaused: snapshot.ppUsdtPaused,
+    ppUsdtEnabled: snapshot.ppUsdtEnabled,
+    usdtDirectEnabled: snapshot.usdtDirectEnabled,
+  });
+
+  let verdictHeldReason: string | null = null;
+  if (!snapshot.aspRootsMatch) {
+    verdictHeldReason =
+      'ASP root and on-chain ASPRegistry root disagree; live verdict and reviewer export are held.';
+  } else if (!capabilities.allowSwapVerdict) {
+    verdictHeldReason =
+      'Route capability check failed (ppUSDT disabled, swaps unsupported, or zap unapproved); verdict and reviewer export are held.';
+  }
+
+  const verdictLocked = verdictHeldReason !== null;
+  const blockStr = snapshot.blockNumber.toString();
+
+  if (snapshot.source === 'replay') {
+    if (verdictLocked) {
+      return {
+        status: 'held',
+        comparisonMode: 'scenario',
+        isFreshLive: false,
+        isStaleLive: false,
+        allowSwapVerdict: capabilities.allowSwapVerdict,
+        verdictLocked: true,
+        verdictHeldReason,
+        canSaveReviewerCopy: false,
+        headerSuffix: `Verdict held · block ${blockStr}`,
+        receiptModeTag: 'Held',
+        drawerHint: 'Verdict held',
+        dataModeLabel: `Replay observation (verdict held · block ${blockStr})`,
+      };
+    }
+    return {
+      status: 'replay',
+      comparisonMode: 'replay',
+      isFreshLive: false,
+      isStaleLive: false,
+      allowSwapVerdict: capabilities.allowSwapVerdict,
+      verdictLocked: false,
+      verdictHeldReason: null,
+      canSaveReviewerCopy: true,
+      headerSuffix: 'Dec 18 replay',
+      receiptModeTag: 'Replay',
+      drawerHint: 'Replay snapshot',
+      dataModeLabel: 'Dec 18 Replay',
+    };
+  }
+
+  const fresh = isQuoteFresh(snapshot.observedAtMs, nowMs);
+  if (verdictLocked) {
+    return {
+      status: 'held',
+      comparisonMode: 'scenario',
+      isFreshLive: false,
+      isStaleLive: !fresh,
+      allowSwapVerdict: capabilities.allowSwapVerdict,
+      verdictLocked: true,
+      verdictHeldReason,
+      canSaveReviewerCopy: false,
+      headerSuffix: `Verdict held · block ${blockStr}`,
+      receiptModeTag: 'Held',
+      drawerHint: 'Verdict held',
+      dataModeLabel: `Live observation (verdict held · block ${blockStr})`,
+    };
+  }
+
+  if (!fresh) {
+    return {
+      status: 'expired',
+      comparisonMode: 'scenario',
+      isFreshLive: false,
+      isStaleLive: true,
+      allowSwapVerdict: capabilities.allowSwapVerdict,
+      verdictLocked: false,
+      verdictHeldReason: null,
+      canSaveReviewerCopy: true,
+      headerSuffix: `Expired observation · block ${blockStr}`,
+      receiptModeTag: 'Expired',
+      drawerHint: 'Expired (>60s)',
+      dataModeLabel: `Expired observation (>60s) · block ${blockStr}`,
+    };
+  }
+
+  return {
+    status: 'live',
+    comparisonMode: 'live',
+    isFreshLive: true,
+    isStaleLive: false,
+    allowSwapVerdict: capabilities.allowSwapVerdict,
+    verdictLocked: false,
+    verdictHeldReason: null,
+    canSaveReviewerCopy: true,
+    headerSuffix: `Live block ${blockStr}`,
+    receiptModeTag: 'Live',
+    drawerHint: `Block ${blockStr}`,
+    dataModeLabel: 'Live (within 60s freshness)',
+  };
+}
+
+export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 export async function fetchWithSingleRetry(
   fetcher: () => Promise<Response>,
   signal?: AbortSignal,
@@ -391,18 +545,24 @@ export async function fetchWithSingleRetry(
 ): Promise<Response> {
   let attempt = 0;
   while (true) {
+    signal?.throwIfAborted();
     attempt += 1;
     try {
       const response = await fetcher();
+      signal?.throwIfAborted();
       if ((response.status === 429 || response.status >= 500) && attempt === 1) {
         await delayAbortable(backoffMs, signal);
+        signal?.throwIfAborted();
         continue;
       }
       return response;
     } catch (error) {
-      if (signal?.aborted) throw error;
+      if (signal?.aborted) {
+        throw signal.reason ?? error;
+      }
       if (attempt === 1) {
         await delayAbortable(backoffMs, signal);
+        signal?.throwIfAborted();
         continue;
       }
       throw error;

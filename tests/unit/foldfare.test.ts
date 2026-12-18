@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, parseAbi } from 'viem';
 import {
   computeBufferShares,
   computeNetShares,
@@ -37,6 +38,7 @@ import {
   assertReadOnlyRpcCall,
   assertRelayerCapabilities,
   assertRouterWiring,
+  deriveSnapshotPresentation,
   evaluateAspRootSync,
   fetchWithSingleRetry,
   isQuoteFresh,
@@ -48,7 +50,9 @@ import {
 import { SessionLifecycle } from '../../src/domain/lifecycle.ts';
 import {
   DEFAULT_DISCLOSED_FIELDS,
+  buildReviewerSlipPreview,
   createReviewerCopy,
+  describeInferenceRisks,
   verifyReviewerCopy,
 } from '../../src/domain/reviewer-copy.ts';
 import {
@@ -57,8 +61,13 @@ import {
   verifyAllDepositArtifacts,
 } from '../../src/services/circuit-integrity.ts';
 import { generateAndVerifySampleDepositProof } from '../../src/services/deposit-proof.ts';
+import { fetchLivePublicSnapshot } from '../../src/services/public-data.ts';
 import { deriveStealthReceivePreview } from '../../src/services/stealth-preview.ts';
-import { doubleFlipG2 } from '../../src/services/verifier-rpc.ts';
+import {
+  callReadOnlyRpc,
+  checkDepositProofOnChain,
+  doubleFlipG2,
+} from '../../src/services/verifier-rpc.ts';
 
 // Strictly block any accidental outbound network calls during offline unit tests
 const originalFetch = globalThis.fetch;
@@ -559,13 +568,12 @@ async function getFixedProofOut() {
   return cachedFixedProofOut;
 }
 
-test('T48: fixed vector matches commitment, 4 public signals, local verifyDeposit=true, and unsigned yield round-trip', async () => {
+test('T48: fixed vector matches commitment, 4 public signals, local verifyDeposit=true, and hides unverified unsigned yield summary', async () => {
   const out = await getFixedProofOut();
   assert.equal(out.commitment.toLowerCase(), FIXED_DEPOSIT_VECTOR.expectedCommitment.toLowerCase());
   assert.equal(out.publicSignals.length, 4);
   assert.equal(out.localVerified, true);
-  assert.ok(out.unsignedYieldSummary !== null);
-  assert.equal(out.unsignedYieldSummary.verifiedRoundTrip, true);
+  assert.equal(out.unsignedYieldSummary, null);
 });
 
 test('T49: value + 1 against the same deposit proof returns false', async () => {
@@ -759,6 +767,664 @@ test('T60: mixed scenario flag strips actionable live marker and replay restores
   }
   assert.equal(REPLAY_SNAPSHOT.source, 'replay');
   assert.equal(REPLAY_SNAPSHOT.blockNumber, 140_008_501n);
+});
+
+// === Blind G3 R1 Regression Tests (Findings 01–12) ===
+
+test('R01 (Finding 01): SessionLifecycle wipeGen/opId & createReviewerCopy abort zeroes temp salts', async () => {
+  const lc = new SessionLifecycle({
+    onTerminateWorker: () => {},
+    onResetStateAndDom: () => {},
+  });
+  const t1 = lc.beginOperation('reviewer-save');
+  const t2 = lc.beginOperation('reviewer-verify');
+  assert.notEqual(t1.opId, t2.opId);
+  assert.equal(t1.wipeGen, lc.getWipeGeneration());
+
+  const salts = Array.from({ length: 8 }, (_, i) => new Uint8Array(32).fill(i + 1));
+  const abortCtrl = new AbortController();
+  abortCtrl.abort(new DOMException('Cleared', 'AbortError'));
+  await assert.rejects(
+    () =>
+      createReviewerCopy({
+        fields: {
+          route: 'r',
+          block: 'b',
+          reference: 'ref',
+          quantity: '10',
+          fee: '1',
+          buffer: '1',
+          delta: '1',
+        },
+        disclose: ['route', 'block'],
+        signal: abortCtrl.signal,
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+  );
+
+  // Verify wipeAll bumps wipeGeneration and invalidates all channel tickets
+  lc.wipeAll();
+  assert.equal(t1.isCurrent(), false);
+  assert.equal(t2.isCurrent(), false);
+  assert.equal(lc.getWipeGeneration(), t1.wipeGen + 1);
+  // Caller-owned buffers registered with lifecycle are zeroed on wipe
+  for (const s of salts) lc.registerSensitiveBuffer(s);
+  lc.wipeAll();
+  for (const s of salts) {
+    assert.equal(s.every((b) => b === 0), true);
+  }
+});
+
+test('R02 (Finding 02): cancelOperation aborts proof and verifier channels independently without starting new ops', () => {
+  const lc = new SessionLifecycle({
+    onTerminateWorker: () => {},
+    onResetStateAndDom: () => {},
+  });
+  const proofT = lc.beginOperation('proof');
+  const verifyT = lc.beginOperation('verifier');
+  assert.equal(proofT.isCurrent(), true);
+  assert.equal(verifyT.isCurrent(), true);
+
+  lc.cancelOperation('proof');
+  lc.cancelOperation('verifier');
+
+  assert.equal(proofT.signal.aborted, true);
+  assert.equal(proofT.isCurrent(), false);
+  assert.equal(verifyT.signal.aborted, true);
+  assert.equal(verifyT.isCurrent(), false);
+  assert.equal(lc.activeOperationCount(), 0);
+  lc.stopIdleTimer();
+});
+
+test('R03 (Finding 03): abort during delayed response.json aborts internal signal and starts zero follow-up RPCs', async () => {
+  // 3a: pre-aborted signal never invokes fetcher
+  const preAborted = new AbortController();
+  preAborted.abort(new DOMException('Already aborted', 'AbortError'));
+  let preCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchWithSingleRetry(async () => {
+        preCalls += 1;
+        return new Response('ok', { status: 200 });
+      }, preAborted.signal),
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+  );
+  assert.equal(preCalls, 0);
+
+  // 3b: eth_chainId resolves headers, delays json(); Clear aborts before json resolves -> 0 follow-up RPCs
+  const outer = new AbortController();
+  const seenMethods: string[] = [];
+  const seenSignals: AbortSignal[] = [];
+  let releaseJson!: (val: unknown) => void;
+
+  const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { method?: string };
+    seenMethods.push(parsed.method ?? 'unknown');
+    if (init?.signal) seenSignals.push(init.signal);
+    return {
+      ok: true,
+      status: 200,
+      json: () =>
+        new Promise((res) => {
+          releaseJson = res;
+        }),
+    } as unknown as Response;
+  }) as typeof fetch;
+
+  const promise = fetchLivePublicSnapshot({ signal: outer.signal, fetchImpl: mockFetch });
+  // Wait for eth_chainId headers to resolve and enter response.json()
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(seenMethods, ['eth_chainId']);
+
+  // Trigger Clear while body parsing is pending
+  outer.abort(new DOMException('Session cleared', 'AbortError'));
+  assert.equal(seenSignals[0]?.aborted, true, 'Internal abort signal must stay linked through response.json()');
+
+  // Release delayed JSON after Clear
+  releaseJson({ jsonrpc: '2.0', id: 1, result: '0x38' });
+
+  await assert.rejects(
+    () => promise,
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+  );
+  assert.deepEqual(seenMethods, ['eth_chainId'], 'Zero follow-up RPCs allowed after Clear');
+});
+
+test('R04 (Finding 04): slip preview, inference warnings, and disclosed fields share one selected list', () => {
+  const fields = {
+    route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
+    block: '140008501 · 0xa3e5',
+    reference: 'id=2 · 2026-09-04T19:24:03.000Z · rate=1000011092667063436',
+    quantity: '10000000000000000000',
+    fee: '56901985092668563',
+    buffer: '30000000000000000',
+    delta: '-25425499407783572',
+  };
+
+  const defaultSlip = buildReviewerSlipPreview({
+    selected: ['route', 'block'],
+    fields,
+    blockNumber: 140_008_501n,
+  });
+  assert.equal(defaultSlip.caption, 'Route and block only');
+  assert.equal(defaultSlip.excludedNote, 'Amount excluded from this copy');
+  assert.equal(defaultSlip.includesNumeric, false);
+
+  const withQtySlip = buildReviewerSlipPreview({
+    selected: ['route', 'block', 'quantity'],
+    fields,
+    blockNumber: 140_008_501n,
+  });
+  assert.notEqual(withQtySlip.caption, 'Route and block only');
+  assert.equal(withQtySlip.includesNumeric, true);
+  assert.equal(withQtySlip.excludedNote.includes('Amount excluded'), false);
+  assert.equal(withQtySlip.lines.some((l) => l.key === 'quantity' && l.value.includes('10000000000000000000')), true);
+
+  // Reference-only addition must NOT keep default "Route and block only" warning, but still excludes numeric amount
+  const refRisks = describeInferenceRisks(['route', 'block', 'reference']).join(' ');
+  assert.equal(refRisks.includes('Route and block only'), false);
+  assert.match(refRisks, /Reference observation ID/);
+  const refSlip = buildReviewerSlipPreview({
+    selected: ['route', 'block', 'reference'],
+    fields,
+    blockNumber: 140_008_501n,
+  });
+  assert.equal(refSlip.excludedNote, 'Amount excluded from this copy');
+});
+
+test('R05 (Finding 05): single snapshot derivation holds verdict/Save on ASP or capability mismatch and labels expired live blocks honestly', () => {
+  const now = 1_700_000_100_000;
+  const liveFresh = {
+    ...REPLAY_SNAPSHOT,
+    source: 'live' as const,
+    blockNumber: 140_016_701n,
+    observedAtMs: now - 5_000,
+  };
+
+  const freshPres = deriveSnapshotPresentation({ snapshot: liveFresh, nowMs: now });
+  assert.equal(freshPres.status, 'live');
+  assert.equal(freshPres.verdictLocked, false);
+  assert.equal(freshPres.canSaveReviewerCopy, true);
+  assert.equal(freshPres.headerSuffix, 'Live block 140016701');
+
+  // ASP mismatch locks verdict & Save and never displays Live or Dec 18 replay
+  const aspMismatch = deriveSnapshotPresentation({
+    snapshot: { ...liveFresh, aspRootsMatch: false },
+    nowMs: now,
+  });
+  assert.equal(aspMismatch.status, 'held');
+  assert.equal(aspMismatch.verdictLocked, true);
+  assert.equal(aspMismatch.canSaveReviewerCopy, false);
+  assert.equal(aspMismatch.headerSuffix.includes('Live'), false);
+  assert.equal(aspMismatch.headerSuffix.includes('Dec 18 replay'), false);
+
+  // !allowSwapVerdict (approvedZaps=false or ppUsdtEnabled=false) locks verdict & Save
+  const zapUnapproved = deriveSnapshotPresentation({
+    snapshot: { ...liveFresh, zapApproved: false },
+    nowMs: now,
+  });
+  assert.equal(zapUnapproved.verdictLocked, true);
+  assert.equal(zapUnapproved.canSaveReviewerCopy, false);
+
+  const assetDisabled = deriveSnapshotPresentation({
+    snapshot: { ...liveFresh, ppUsdtEnabled: false },
+    nowMs: now,
+  });
+  assert.equal(assetDisabled.verdictLocked, true);
+  assert.equal(assetDisabled.canSaveReviewerCopy, false);
+
+  // Expired >60s live block NEVER labeled "Dec 18 replay" or "Live"
+  const expiredPres = deriveSnapshotPresentation({
+    snapshot: { ...liveFresh, blockNumber: 140_016_409n, observedAtMs: now - 65_000 },
+    nowMs: now,
+  });
+  assert.equal(expiredPres.status, 'expired');
+  assert.equal(expiredPres.headerSuffix, 'Expired observation · block 140016409');
+  assert.equal(expiredPres.headerSuffix.includes('Dec 18 replay'), false);
+  assert.equal(expiredPres.headerSuffix.includes('Live'), false);
+  assert.equal(expiredPres.comparisonMode, 'scenario');
+});
+
+test('R06 (Finding 06): maxRelayFee 0n is unlimited and positive cap enforces F <= maxRelayFee before quoteWithdraw', async () => {
+  // 0n = unlimited per SDK
+  const unlimited = computeNetShares(10n * UNIT, 5n * UNIT, 0n);
+  assert.equal(unlimited.ok, true);
+
+  // Positive cap rejects Q=10, F=5, max=1 ppUSDT
+  const capped = computeNetShares(10n * UNIT, 5n * UNIT, 1n * UNIT);
+  assert.equal(capped.ok, false);
+  if (!capped.ok) assert.equal(capped.reasonCode, 'RELAY_FEE_EXCEEDS_MAX');
+
+  // Verify live fetch path enforces maxRelayFee BEFORE quoteWithdraw(afterRelayShares / netShares)
+  const entryAbi = parseAbi([
+    'function poolVault() view returns (address)',
+    'function assets(address) view returns (bool enabled, uint256 minAmount, uint256 vettingFeeBPS, uint256 maxRelayFee)',
+  ]);
+  const routerAbi = parseAbi([
+    'function VAULT() view returns (address)',
+    'function UNDERLYING() view returns (address)',
+    'function A_TOKEN() view returns (address)',
+    'function ZAP() view returns (address)',
+    'function quote(uint256 shares) view returns (uint256 underlyingNeeded)',
+    'function quoteWithdraw(uint256 shares) view returns (uint256 underlyingOut)',
+  ]);
+  const quoteWithdrawAmounts: bigint[] = [];
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const jsonResp = (data: unknown) =>
+      new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    if (url.includes('/public-key')) return jsonResp({ publicKey: REPLAY_SNAPSHOT.aspPublicKey });
+    if (url.includes('/global/public/entrypoints')) {
+      return jsonResp({
+        pools: [
+          {
+            poolId: '3',
+            chainId: '56',
+            entrypoint: CONTRACTS.entrypoint,
+            poolVault: CONTRACTS.poolVault,
+            keystore: CONTRACTS.keystore,
+          },
+        ],
+      });
+    }
+    if (url.includes('/association-set/root')) return jsonResp({ root: REPLAY_SNAPSHOT.aspRoot });
+    if (url.includes('/ppusdc-rate-history')) {
+      return jsonResp({
+        ppUsdcAddress: CONTRACTS.ppUSDT,
+        lastSyncedId: 2,
+        snapshots: [
+          {
+            id: '2',
+            exchangeRate: REPLAY_RATE_OBSERVATIONS[0]!.exchangeRate.toString(),
+            shareDecimals: 18,
+            assetDecimals: 18,
+            feeBps: 2000,
+            observationBlock: '119974051',
+            observationTimestamp: '2026-09-04T19:24:03.000Z',
+          },
+        ],
+      });
+    }
+    if (url.includes('/v1/details/evm/56')) {
+      return jsonResp({
+        id: 56,
+        name: 'BNB Smart Chain',
+        type: 'evm',
+        relayerAddress: CONTRACTS.exampleRecipient,
+        contracts: {
+          entrypoint: CONTRACTS.entrypoint,
+          poolVault: CONTRACTS.poolVault,
+          relay: CONTRACTS.privacyPoolRelay,
+          relaySwaps: CONTRACTS.relaySwaps,
+        },
+        swapsSupported: true,
+        processors: [CONTRACTS.ppRouter],
+        assets: [{ address: CONTRACTS.ppUSDT, ticker: 'ppUSDT' }],
+        yield: [
+          {
+            router: CONTRACTS.ppRouter,
+            zap: CONTRACTS.zap,
+            ppToken: CONTRACTS.ppUSDT,
+            ppDecimals: 18,
+            underlying: CONTRACTS.usdt,
+            underlyingSymbol: 'USDT',
+            underlyingDecimals: 18,
+          },
+        ],
+      });
+    }
+    if (url.includes('/v1/quote')) {
+      // Return F = 5 ppUSDT > maxRelayFee (1 ppUSDT)
+      return jsonResp({
+        feeAmount: (5n * UNIT).toString(),
+        txCost: '2650000',
+        gasPrice: '50000000',
+      });
+    }
+
+    // JSON-RPC
+    const rpc = JSON.parse(String(init?.body ?? '{}')) as {
+      id: number;
+      method: string;
+      params: unknown[];
+    };
+    const okRpc = (result: unknown) => jsonResp({ jsonrpc: '2.0', id: rpc.id, result });
+    if (rpc.method === 'eth_chainId') return okRpc('0x38');
+    if (rpc.method === 'eth_getBlockByNumber') {
+      return okRpc({
+        number: '0x8585cc5',
+        hash: REPLAY_SNAPSHOT.blockHash,
+        timestamp: '0x69438f7d',
+      });
+    }
+    if (rpc.method === 'eth_getCode') return okRpc('0x60806040');
+    if (rpc.method === 'eth_call') {
+      const callObj = rpc.params[0] as { to: string; data: `0x${string}` };
+      const to = callObj.to.toLowerCase();
+      const sel = callObj.data.slice(0, 10).toLowerCase();
+
+      if (to === CONTRACTS.poolVault.toLowerCase()) {
+        if (sel === '0x5c975abb') return okRpc(encodeAbiParameters([{ type: 'bool' }], [false])); // paused
+        if (sel === '0x26120c88') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.observedDepositVerifier])); // depositVerifier
+        if (sel === '0x66f5954b' || sel === '0x7e4e0d86' || sel === '0x3b81693b') {
+          return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.aspRegistry]));
+        }
+        // Fallback decode by selector
+        const pvAbi = parseAbi([
+          'function paused() view returns (bool)',
+          'function depositVerifier() view returns (address)',
+          'function aspRegistry() view returns (address)',
+          'function keystore() view returns (address)',
+        ]);
+        const dec = decodeFunctionData({ abi: pvAbi, data: callObj.data });
+        if (dec.functionName === 'aspRegistry') {
+          return okRpc(encodeFunctionResult({ abi: pvAbi, functionName: 'aspRegistry', result: CONTRACTS.aspRegistry }));
+        }
+        if (dec.functionName === 'keystore') {
+          return okRpc(encodeFunctionResult({ abi: pvAbi, functionName: 'keystore', result: CONTRACTS.keystore }));
+        }
+      }
+      if (to === CONTRACTS.entrypoint.toLowerCase()) {
+        const dec = decodeFunctionData({ abi: entryAbi, data: callObj.data });
+        if (dec.functionName === 'poolVault') {
+          return okRpc(encodeFunctionResult({ abi: entryAbi, functionName: 'poolVault', result: CONTRACTS.poolVault }));
+        }
+        if (dec.functionName === 'assets') {
+          const asset = String(dec.args[0]).toLowerCase();
+          const isPpUsdt = asset === CONTRACTS.ppUSDT.toLowerCase();
+          return okRpc(
+            encodeFunctionResult({
+              abi: entryAbi,
+              functionName: 'assets',
+              // maxRelayFee = 1 ppUSDT for ppUSDT
+              result: isPpUsdt ? [true, 10n * UNIT, 0n, 1n * UNIT] : [false, 0n, 0n, 0n],
+            })
+          );
+        }
+      }
+      if (to === CONTRACTS.aspRegistry.toLowerCase()) {
+        return okRpc(encodeAbiParameters([{ type: 'uint256' }], [BigInt(REPLAY_SNAPSHOT.registryRoot)]));
+      }
+      if (to === CONTRACTS.ppRouter.toLowerCase()) {
+        const dec = decodeFunctionData({ abi: routerAbi, data: callObj.data });
+        if (dec.functionName === 'VAULT') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.ppUSDT]));
+        if (dec.functionName === 'UNDERLYING') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.usdt]));
+        if (dec.functionName === 'A_TOKEN') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.aBnbUSDT]));
+        if (dec.functionName === 'ZAP') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.zap]));
+        if (dec.functionName === 'quote') {
+          return okRpc(
+            encodeAbiParameters(
+              [{ type: 'uint256' }, { type: 'uint256' }],
+              [dec.args[0], dec.args[0]]
+            )
+          );
+        }
+        if (dec.functionName === 'quoteWithdraw') {
+          quoteWithdrawAmounts.push(dec.args[0]);
+          return okRpc(encodeAbiParameters([{ type: 'uint256' }], [dec.args[0]]));
+        }
+      }
+      if (to === CONTRACTS.ppUSDT.toLowerCase()) {
+        const ppAbi = parseAbi([
+          'function paused() view returns (bool)',
+          'function decimals() view returns (uint8)',
+          'function exchangeRate() view returns (uint256)',
+        ]);
+        const dec = decodeFunctionData({ abi: ppAbi, data: callObj.data });
+        if (dec.functionName === 'paused') return okRpc(encodeAbiParameters([{ type: 'bool' }], [false]));
+        if (dec.functionName === 'decimals') return okRpc(encodeAbiParameters([{ type: 'uint8' }], [18]));
+        if (dec.functionName === 'exchangeRate') {
+          return okRpc(encodeAbiParameters([{ type: 'uint256' }], [REPLAY_SNAPSHOT.currentExchangeRate]));
+        }
+      }
+      if (to === CONTRACTS.relaySwaps.toLowerCase()) {
+        return okRpc(encodeAbiParameters([{ type: 'bool' }], [true]));
+      }
+      if (to === CONTRACTS.aavePool.toLowerCase()) {
+        const aaveAbi = parseAbi([
+          'function getReserveData(address asset) view returns (uint256, uint128, uint128, uint128, uint128, uint128, uint40, uint16, address, address, address, address, uint128, uint128, uint128)',
+        ]);
+        return okRpc(
+          encodeFunctionResult({
+            abi: aaveAbi,
+            functionName: 'getReserveData',
+            result: [
+              0n,
+              0n,
+              14_764_503_506_427_307_790_526_560n,
+              0n,
+              0n,
+              0n,
+              0,
+              0,
+              CONTRACTS.aBnbUSDT,
+              CONTRACTS.usdt,
+              CONTRACTS.usdt,
+              CONTRACTS.usdt,
+              0n,
+              0n,
+              0n,
+            ],
+          })
+        );
+      }
+    }
+    throw new Error(`Unexpected mock request: ${url}`);
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () => fetchLivePublicSnapshot({ fetchImpl: mockFetch }),
+    /exceeds configured maximum allowance/i
+  );
+  // Only gross quoteWithdraw(10n*UNIT) / quoteWithdraw(100n*UNIT) may have run in parallel with getSwapQuote;
+  // net/afterRelay quoteWithdraw (< 10n * UNIT) MUST NOT have been called!
+  assert.equal(
+    quoteWithdrawAmounts.some((amt) => amt !== 10n * UNIT && amt !== 100n * UNIT),
+    false,
+    'quoteWithdraw for afterRelay/netShares must not run when F > maxRelayFee'
+  );
+});
+
+test('R07 (Finding 07): buildable circuit source layout, GPL-3.0-or-later upstream credit, deployed notices, footer links, and non-overlapping headers', () => {
+  const circuitsRoot = join(repoRoot, 'third_party/0xbow-circuits');
+  const upstreamPkg = JSON.parse(readFileSync(join(circuitsRoot, 'package.json'), 'utf8')) as {
+    license: string;
+  };
+  assert.equal(upstreamPkg.license, 'GPL-3.0-or-later');
+  assert.equal(existsSync(join(circuitsRoot, 'deposit.circom')), true);
+  assert.equal(existsSync(join(circuitsRoot, 'templates/Deposit.circom')), true);
+  assert.equal(existsSync(join(circuitsRoot, 'circomlib/LICENSE')), true);
+
+  // Verify every include from deposit.circom resolves transitively
+  const visited = new Set<string>();
+  const walkIncludes = (file: string) => {
+    const abs = resolve(file);
+    if (visited.has(abs)) return;
+    assert.equal(existsSync(abs), true, `Missing circuit include ${abs}`);
+    visited.add(abs);
+    const src = readFileSync(abs, 'utf8');
+    for (const m of src.matchAll(/include\s+"([^"]+)"/g)) {
+      const inc = m[1]!;
+      const rel = resolve(dirname(abs), inc);
+      const lib = resolve(circuitsRoot, inc);
+      walkIncludes(existsSync(rel) ? rel : lib);
+    }
+  };
+  walkIncludes(join(circuitsRoot, 'deposit.circom'));
+  assert.equal(visited.size, 9);
+
+  // Deployed notices alongside binaries + footer links
+  assert.equal(existsSync(join(repoRoot, 'public/circuits/deposit/LICENSE')), true);
+  assert.equal(existsSync(join(repoRoot, 'public/circuits/deposit/THIRD-PARTY-NOTICES.md')), true);
+  assert.equal(existsSync(join(repoRoot, 'public/circuits/deposit/PIN.md')), true);
+
+  const notices = readFileSync(join(repoRoot, 'public/circuits/deposit/THIRD-PARTY-NOTICES.md'), 'utf8');
+  assert.match(notices, /GPL-3\.0-or-later/);
+  assert.match(notices, /GPL-3\.0-only/);
+  assert.match(notices, /viem/);
+
+  const html = readFileSync(join(repoRoot, 'index.html'), 'utf8');
+  assert.match(html, /\.\/circuits\/deposit\/LICENSE/);
+  assert.match(html, /\.\/circuits\/deposit\/THIRD-PARTY-NOTICES\.md/);
+  assert.match(html, /\.\/circuits\/deposit\/PIN\.md/);
+  assert.match(html, /https:\/\/github\.com\/janitestkr-collab\/foldfare-privacy-pools/);
+
+  // Non-overlapping per-path _headers
+  const headers = readFileSync(join(repoRoot, 'public/_headers'), 'utf8');
+  assert.equal(/^\/\*\s*$/m.test(headers), false);
+  assert.equal(/^\/circuits\/deposit\/\*\s*$/m.test(headers), false);
+});
+
+test('R09 (Finding 09): offline verifier strictly validates sibling side/parity, uniqueness, types, units, count, and keys', async () => {
+  const fields = {
+    route: 'BNB Chain (56) · ppUSDT to BNB',
+    block: '140008501 · 0xa3e5',
+    reference: 'id=2',
+    quantity: '10000000000000000000',
+    fee: '56901985092668563',
+    buffer: '30000000000000000',
+    delta: '-25425499407783572',
+  };
+  const { payload } = await createReviewerCopy({ fields, disclose: ['route', 'block'] });
+  assert.equal((await verifyReviewerCopy(payload, payload.root)).valid, true);
+
+  // 1. Invalid sibling position string (the exact G3 R1 repro: 'right' -> 'invalid')
+  const invalidPos = structuredClone(payload);
+  (invalidPos.disclosedFields[0]!.siblings[0] as { position: string }).position = 'invalid';
+  assert.equal((await verifyReviewerCopy(invalidPos, payload.root)).valid, false);
+
+  // 2. Wrong parity ('left' for index 0 at level 0)
+  const wrongParity = structuredClone(payload);
+  (wrongParity.disclosedFields[0]!.siblings[0] as { position: string }).position = 'left';
+  assert.equal((await verifyReviewerCopy(wrongParity, payload.root)).valid, false);
+
+  // 3. Duplicate disclosed field
+  const dupField = structuredClone(payload);
+  (dupField.disclosedFields as unknown[]).push(structuredClone(payload.disclosedFields[0]!));
+  (dupField as { omittedFieldCount: number }).omittedFieldCount = 4;
+  assert.equal((await verifyReviewerCopy(dupField, payload.root)).valid, false);
+
+  // 4. Unexpected extra top-level key
+  const extraKey = { ...structuredClone(payload), injected: true };
+  assert.equal((await verifyReviewerCopy(extraKey, payload.root)).valid, false);
+
+  // 5. Wrong unit / type / omittedFieldCount
+  const wrongUnit = structuredClone(payload);
+  (wrongUnit.disclosedFields[0] as { unit: string }).unit = 'wrong-unit';
+  assert.equal((await verifyReviewerCopy(wrongUnit, payload.root)).valid, false);
+
+  const wrongOmitted = structuredClone(payload);
+  (wrongOmitted as { omittedFieldCount: number }).omittedFieldCount = 99;
+  assert.equal((await verifyReviewerCopy(wrongOmitted, payload.root)).valid, false);
+});
+
+test('R10 & R11 (Findings 10 & 11): mobile keeps Example · No funds move visible and reduced-motion sets 0ms transitions', () => {
+  const css = readFileSync(join(repoRoot, 'src/styles.css'), 'utf8');
+  // Mobile media query must not hide .meta-secondary
+  assert.equal(/\.meta-secondary\s*\{\s*display:\s*none/m.test(css), false);
+  // Fold buffer row transitions transform + opacity 260ms, and reduced-motion zeros it
+  assert.match(css, /\.receipt-row\.is-buffer-row[\s\S]*opacity\s+260ms[\s\S]*transform\s+260ms/);
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)[\s\S]*transition-duration:\s*0ms/);
+});
+
+test('R12 (Finding 12): checkDepositProofOnChain pins one hex block tag for depositVerifier() + both verifyProof eth_calls', async () => {
+  const out = await getFixedProofOut();
+  const formatted = {
+    pA: [BigInt(out.formattedProof.pA[0]), BigInt(out.formattedProof.pA[1])] as const,
+    pB: [
+      [BigInt(out.formattedProof.pB[0][0]), BigInt(out.formattedProof.pB[0][1])] as const,
+      [BigInt(out.formattedProof.pB[1][0]), BigInt(out.formattedProof.pB[1][1])] as const,
+    ] as const,
+    pC: [BigInt(out.formattedProof.pC[0]), BigInt(out.formattedProof.pC[1])] as const,
+    pubSignals: [
+      BigInt(out.formattedProof.pubSignals[0]),
+      BigInt(out.formattedProof.pubSignals[1]),
+      BigInt(out.formattedProof.pubSignals[2]),
+      BigInt(out.formattedProof.pubSignals[3]),
+    ] as const,
+  };
+
+  const newVerifier = '0x2222222222222222222222222222222222222222' as const;
+  const pinnedTag = '0x8587b19' as const;
+  const ethCalls: { to: string; data: string; blockTag: string }[] = [];
+
+  const mockFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const rpc = JSON.parse(String(init?.body ?? '{}')) as {
+      id: number;
+      method: string;
+      params: unknown[];
+    };
+    const okRpc = (result: unknown) =>
+      new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    if (rpc.method === 'eth_blockNumber') return okRpc(pinnedTag);
+    if (rpc.method === 'eth_call') {
+      const [callObj, tag] = rpc.params as [{ to: string; data: string }, string];
+      ethCalls.push({ to: callObj.to, data: callObj.data, blockTag: tag });
+      if (callObj.to.toLowerCase() === CONTRACTS.poolVault.toLowerCase()) {
+        return okRpc(encodeAbiParameters([{ type: 'address' }], [newVerifier]));
+      }
+      // First verifyProof = true, second (tampered) = false
+      const isTampered = ethCalls.length === 3;
+      return okRpc(encodeAbiParameters([{ type: 'bool' }], [!isTampered]));
+    }
+    throw new Error(`Unexpected RPC ${rpc.method}`);
+  }) as typeof fetch;
+
+  const res = await checkDepositProofOnChain({
+    rpcUrl: 'https://example.invalid',
+    verifierAddress: CONTRACTS.observedDepositVerifier,
+    proof: formatted,
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.blockTag, pinnedTag);
+  assert.equal(res.blockNumber, BigInt(pinnedTag));
+  assert.equal(res.verifierAddress.toLowerCase(), newVerifier.toLowerCase());
+  assert.equal(res.verifierAddressChanged, true);
+  assert.equal(res.validProofAccepted, true);
+  assert.equal(res.tamperedValueAccepted, false);
+  assert.equal(ethCalls.length, 3, 'Must execute depositVerifier() + 2 verifyProof eth_calls');
+  assert.equal(
+    ethCalls.every((c) => c.blockTag === pinnedTag),
+    true,
+    'depositVerifier() and both verifyProof eth_calls must share one pinned hex block tag'
+  );
+  assert.equal(ethCalls[0]!.to.toLowerCase(), CONTRACTS.poolVault.toLowerCase());
+  assert.equal(ethCalls[1]!.to.toLowerCase(), newVerifier.toLowerCase());
+  assert.equal(ethCalls[2]!.to.toLowerCase(), newVerifier.toLowerCase());
+
+  // Also test callReadOnlyRpc timeout enforcement across body parsing (Finding 03)
+  await assert.rejects(
+    () =>
+      callReadOnlyRpc({
+        rpcUrl: 'https://example.invalid',
+        method: 'eth_chainId',
+        rpcParams: [],
+        timeoutMs: 30,
+        fetchImpl: (async () =>
+          ({
+            ok: true,
+            status: 200,
+            json: () => new Promise(() => {}),
+          }) as unknown as Response) as typeof fetch,
+      }),
+    (err: unknown) => err instanceof DOMException && err.name === 'TimeoutError'
+  );
+
+  // Clean up BN254 curve worker pool if re-opened
+  const curve = (globalThis as { curve_bn128?: { terminate?: () => Promise<void> } }).curve_bn128;
+  if (curve?.terminate) {
+    await curve.terminate();
+  }
 });
 
 // Restore original fetch on test module exit

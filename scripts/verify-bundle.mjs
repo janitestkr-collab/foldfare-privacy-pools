@@ -82,8 +82,20 @@ for (const [rel, expectedSha] of Object.entries(EXPECTED_CIRCUITS)) {
 if (!existsSync(join(distDir, 'circuits/deposit/LICENSE'))) {
   errors.push('Missing GPLv3 LICENSE in dist/circuits/deposit/LICENSE');
 }
-if (!existsSync(join(distDir, '_headers'))) {
+if (!existsSync(join(distDir, 'circuits/deposit/THIRD-PARTY-NOTICES.md'))) {
+  errors.push('Missing THIRD-PARTY-NOTICES.md in dist/circuits/deposit/THIRD-PARTY-NOTICES.md');
+}
+if (!existsSync(join(distDir, 'circuits/deposit/PIN.md'))) {
+  errors.push('Missing PIN.md in dist/circuits/deposit/PIN.md');
+}
+const headersPath = join(distDir, '_headers');
+if (!existsSync(headersPath)) {
   errors.push('Missing _headers in dist/_headers');
+} else {
+  const headersText = readFileSync(headersPath, 'utf8');
+  if (/^\/\*\s*$/m.test(headersText) || /^\/circuits\/deposit\/\*\s*$/m.test(headersText)) {
+    errors.push('Overlapping wildcard rules found in dist/_headers');
+  }
 }
 
 if (errors.length > 0) {

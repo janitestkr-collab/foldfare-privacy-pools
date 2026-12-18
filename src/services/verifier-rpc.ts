@@ -1,13 +1,19 @@
 import { decodeFunctionResult, encodeFunctionData, parseAbi } from 'viem';
-import { RPC_TIMEOUT_MS } from '../domain/constants.ts';
+import { CONTRACTS, RPC_TIMEOUT_MS } from '../domain/constants.ts';
 import {
   assertJsonRpcSuccess,
   assertReadOnlyRpcCall,
   fetchWithSingleRetry,
+  raceWithAbort,
+  sameAddress,
 } from '../domain/guards.ts';
 
 export const DEPOSIT_VERIFIER_ABI = parseAbi([
   'function verifyProof(uint256[2] _pA, uint256[2][2] _pB, uint256[2] _pC, uint256[4] _pubSignals) view returns (bool)',
+]);
+
+const POOL_VAULT_VERIFIER_ABI = parseAbi([
+  'function depositVerifier() view returns (address)',
 ]);
 
 export interface FormattedChainProof {
@@ -101,6 +107,8 @@ export async function callReadOnlyRpc<T = unknown>(params: {
   readonly timeoutMs?: number;
   readonly fetchImpl?: typeof fetch;
 }): Promise<T> {
+  params.signal?.throwIfAborted();
+
   const firstParam = params.rpcParams[0];
   const calldata =
     firstParam && typeof firstParam === 'object' && 'data' in firstParam
@@ -115,13 +123,36 @@ export async function callReadOnlyRpc<T = unknown>(params: {
   const doFetch = params.fetchImpl ?? fetch;
   const timeoutMs = params.timeoutMs ?? RPC_TIMEOUT_MS;
 
-  const response = await fetchWithSingleRetry(async () => {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const onOuterAbort = () => controller.abort();
-    params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+  const attemptState: {
+    cleanup: (() => void) | null;
+    signal: AbortSignal | undefined;
+  } = { cleanup: null, signal: undefined };
 
-    try {
+  try {
+    const response = await fetchWithSingleRetry(async () => {
+      params.signal?.throwIfAborted();
+      attemptState.cleanup?.();
+      attemptState.cleanup = null;
+
+      const controller = new AbortController();
+      const timer = setTimeout(
+        () => controller.abort(new DOMException('RPC request timed out', 'TimeoutError')),
+        timeoutMs
+      );
+      const onOuterAbort = () =>
+        controller.abort(params.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+
+      if (params.signal?.aborted) {
+        clearTimeout(timer);
+        params.signal.throwIfAborted();
+      }
+      params.signal?.addEventListener('abort', onOuterAbort, { once: true });
+      attemptState.signal = controller.signal;
+      attemptState.cleanup = () => {
+        clearTimeout(timer);
+        params.signal?.removeEventListener('abort', onOuterAbort);
+      };
+
       return await doFetch(params.rpcUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -137,30 +168,35 @@ export async function callReadOnlyRpc<T = unknown>(params: {
           params: params.rpcParams,
         }),
       });
-    } finally {
-      clearTimeout(timer);
-      params.signal?.removeEventListener('abort', onOuterAbort);
+    }, params.signal);
+
+    params.signal?.throwIfAborted();
+    if (!response.ok) {
+      throw new Error(`RPC HTTP ${response.status} on ${params.method}`);
     }
-  }, params.signal);
 
-  if (!response.ok) {
-    throw new Error(`RPC HTTP ${response.status} on ${params.method}`);
-  }
+    const json = (await raceWithAbort(response.json(), attemptState.signal ?? params.signal)) as {
+      result?: T;
+      error?: { code?: number; message?: string };
+    };
+    params.signal?.throwIfAborted();
 
-  const json = (await response.json()) as {
-    result?: T;
-    error?: { code?: number; message?: string };
-  };
-  const checked = assertJsonRpcSuccess(json);
-  if (!checked.ok) {
-    throw new Error(checked.error);
+    const checked = assertJsonRpcSuccess(json);
+    if (!checked.ok) {
+      throw new Error(checked.error);
+    }
+    return checked.result;
+  } finally {
+    attemptState.cleanup?.();
   }
-  return checked.result;
 }
 
 export interface OnChainVerifierCheckResult {
   readonly verifierAddress: `0x${string}`;
-  readonly blockTag: string;
+  readonly blockTag: `0x${string}`;
+  readonly blockNumber: bigint;
+  readonly verifierResolvedAtBlock: bigint;
+  readonly verifierAddressChanged: boolean;
   readonly validProofAccepted: boolean;
   readonly tamperedValueAccepted: boolean;
   readonly originalValueAtomic: string;
@@ -169,13 +205,62 @@ export interface OnChainVerifierCheckResult {
 
 export async function checkDepositProofOnChain(params: {
   readonly rpcUrl: string;
-  readonly verifierAddress: `0x${string}`;
+  readonly verifierAddress?: `0x${string}`;
+  readonly poolVaultAddress?: `0x${string}`;
   readonly proof: FormattedChainProof;
-  readonly blockTag?: string;
+  readonly blockTag?: `0x${string}`;
   readonly signal?: AbortSignal;
   readonly fetchImpl?: typeof fetch;
 }): Promise<OnChainVerifierCheckResult> {
-  const tag = params.blockTag ?? 'latest';
+  params.signal?.throwIfAborted();
+
+  // Pin ONE exact hex block tag for depositVerifier() + both verifyProof eth_calls (Finding 12)
+  let pinnedBlockTag: `0x${string}`;
+  if (params.blockTag && /^0x[0-9a-fA-F]+$/.test(params.blockTag)) {
+    pinnedBlockTag = params.blockTag;
+  } else {
+    const latestHex = await callReadOnlyRpc<`0x${string}`>({
+      rpcUrl: params.rpcUrl,
+      method: 'eth_blockNumber',
+      rpcParams: [],
+      signal: params.signal,
+      fetchImpl: params.fetchImpl,
+    });
+    params.signal?.throwIfAborted();
+    if (typeof latestHex !== 'string' || !/^0x[0-9a-fA-F]+$/.test(latestHex)) {
+      throw new Error('Failed to pin hex block tag from eth_blockNumber.');
+    }
+    pinnedBlockTag = latestHex;
+  }
+  const blockNumber = BigInt(pinnedBlockTag);
+
+  // Resolve live PoolVault.depositVerifier() at the exact same pinned hex block tag
+  const vaultAddress = params.poolVaultAddress ?? CONTRACTS.poolVault;
+  const verifierQueryData = encodeFunctionData({
+    abi: POOL_VAULT_VERIFIER_ABI,
+    functionName: 'depositVerifier',
+  });
+  const resolvedVerifierRaw = await callReadOnlyRpc<`0x${string}`>({
+    rpcUrl: params.rpcUrl,
+    method: 'eth_call',
+    rpcParams: [{ to: vaultAddress, data: verifierQueryData }, pinnedBlockTag],
+    signal: params.signal,
+    fetchImpl: params.fetchImpl,
+  });
+  params.signal?.throwIfAborted();
+
+  const resolvedVerifier = decodeFunctionResult({
+    abi: POOL_VAULT_VERIFIER_ABI,
+    functionName: 'depositVerifier',
+    data: resolvedVerifierRaw,
+  });
+  if (
+    !resolvedVerifier ||
+    resolvedVerifier === '0x0000000000000000000000000000000000000000'
+  ) {
+    throw new Error('PoolVault.depositVerifier() returned zero address.');
+  }
+
   const validCalldata = encodeVerifyProofCalldata(params.proof);
   const tamperedProof: FormattedChainProof = {
     ...params.proof,
@@ -188,22 +273,24 @@ export async function checkDepositProofOnChain(params: {
   };
   const tamperedCalldata = encodeVerifyProofCalldata(tamperedProof);
 
+  params.signal?.throwIfAborted();
   const [validHex, tamperedHex] = await Promise.all([
     callReadOnlyRpc<`0x${string}`>({
       rpcUrl: params.rpcUrl,
       method: 'eth_call',
-      rpcParams: [{ to: params.verifierAddress, data: validCalldata }, tag],
+      rpcParams: [{ to: resolvedVerifier, data: validCalldata }, pinnedBlockTag],
       signal: params.signal,
       fetchImpl: params.fetchImpl,
     }),
     callReadOnlyRpc<`0x${string}`>({
       rpcUrl: params.rpcUrl,
       method: 'eth_call',
-      rpcParams: [{ to: params.verifierAddress, data: tamperedCalldata }, tag],
+      rpcParams: [{ to: resolvedVerifier, data: tamperedCalldata }, pinnedBlockTag],
       signal: params.signal,
       fetchImpl: params.fetchImpl,
     }),
   ]);
+  params.signal?.throwIfAborted();
 
   const validProofAccepted = Boolean(
     decodeFunctionResult({
@@ -220,9 +307,16 @@ export async function checkDepositProofOnChain(params: {
     })
   );
 
+  const verifierAddressChanged = Boolean(
+    params.verifierAddress && !sameAddress(resolvedVerifier, params.verifierAddress)
+  );
+
   return {
-    verifierAddress: params.verifierAddress,
-    blockTag: tag,
+    verifierAddress: resolvedVerifier,
+    blockTag: pinnedBlockTag,
+    blockNumber,
+    verifierResolvedAtBlock: blockNumber,
+    verifierAddressChanged,
     validProofAccepted,
     tamperedValueAccepted,
     originalValueAtomic: params.proof.pubSignals[2].toString(),

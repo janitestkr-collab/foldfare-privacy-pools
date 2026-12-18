@@ -4,7 +4,9 @@ export const UNIT = 10n ** 18n;
 export const SWAP_BUFFER_BPS = 30n;
 export const BPS_DENOMINATOR = 10_000n;
 export const MIN_DEPOSIT_PPUSDT = 10n * UNIT;
-export const MAX_DEPOSIT_PPUSDT = 1_200n * UNIT;
+export const OBSERVED_MAX_RELAY_FEE_PPUSDT = 1_200n * UNIT;
+/** @deprecated Renamed to OBSERVED_MAX_RELAY_FEE_PPUSDT (Entrypoint assets().maxRelayFee). */
+export const MAX_DEPOSIT_PPUSDT = OBSERVED_MAX_RELAY_FEE_PPUSDT;
 export const MAX_UINT128_EXCLUSIVE = 1n << 128n;
 export const MAX_UINT160_EXCLUSIVE = 1n << 160n;
 export const FRESHNESS_WINDOW_MS = 60_000;
@@ -138,6 +140,7 @@ export interface PublicDataSnapshot {
   readonly ppUsdtPaused: boolean;
   readonly ppUsdtEnabled: boolean;
   readonly usdtDirectEnabled: boolean;
+  readonly maxRelayFeeShares: bigint;
   readonly currentExchangeRate: bigint;
   readonly aaveSupplyRateRay: bigint | null;
   readonly rateHistoryPageOnly: boolean;
@@ -166,6 +169,7 @@ export const REPLAY_SNAPSHOT: PublicDataSnapshot = {
   ppUsdtPaused: false,
   ppUsdtEnabled: true,
   usdtDirectEnabled: false,
+  maxRelayFeeShares: OBSERVED_MAX_RELAY_FEE_PPUSDT,
   currentExchangeRate: 1_006_212_731_102_114_002n,
   aaveSupplyRateRay: 14_764_503_506_427_307_790_526_560n,
   rateHistoryPageOnly: true,

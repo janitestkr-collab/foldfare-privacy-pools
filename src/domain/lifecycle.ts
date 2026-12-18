@@ -2,6 +2,8 @@ import { IDLE_WIPE_MS } from './constants.ts';
 
 export interface OperationTicket {
   readonly gen: number;
+  readonly opId: number;
+  readonly wipeGen: number;
   readonly signal: AbortSignal;
   isCurrent(): boolean;
 }
@@ -13,6 +15,8 @@ export interface WipeHooks {
 
 export class SessionLifecycle {
   private generation = 0;
+  private wipeGeneration = 0;
+  private nextOpId = 0;
   private readonly controllers = new Map<string, AbortController>();
   private readonly sensitiveBuffers = new Set<Uint8Array>();
   private readonly objectUrls = new Set<string>();
@@ -30,6 +34,10 @@ export class SessionLifecycle {
     return this.generation;
   }
 
+  getWipeGeneration(): number {
+    return this.wipeGeneration;
+  }
+
   activeOperationCount(): number {
     return this.controllers.size;
   }
@@ -45,22 +53,36 @@ export class SessionLifecycle {
   beginOperation(channel: string): OperationTicket {
     const prev = this.controllers.get(channel);
     if (prev) {
-      prev.abort();
+      prev.abort(new DOMException('Superseded', 'AbortError'));
       this.controllers.delete(channel);
     }
     const controller = new AbortController();
     this.controllers.set(channel, controller);
     this.generation += 1;
+    this.nextOpId += 1;
     const gen = this.generation;
+    const opId = this.nextOpId;
+    const wipeGen = this.wipeGeneration;
     const latestForChannel = controller;
     return {
       gen,
+      opId,
+      wipeGen,
       signal: controller.signal,
       isCurrent: () =>
         !controller.signal.aborted &&
         this.controllers.get(channel) === latestForChannel &&
-        gen <= this.generation,
+        this.wipeGeneration === wipeGen,
     };
+  }
+
+  cancelOperation(channel: string): void {
+    const prev = this.controllers.get(channel);
+    if (prev) {
+      prev.abort(new DOMException('Cancelled', 'AbortError'));
+      this.controllers.delete(channel);
+    }
+    this.generation += 1;
   }
 
   endOperation(channel: string, signal: AbortSignal): void {
@@ -106,12 +128,13 @@ export class SessionLifecycle {
   }
 
   wipeAll(): void {
-    // 1. Increment generation so any late async/Worker event is discarded
+    // 1. Increment generation and wipeGeneration so any late async/Worker event is discarded
     this.generation += 1;
+    this.wipeGeneration += 1;
 
-    // 2. Abort all active network/proof operations
+    // 2. Abort all active network/proof/export operations
     for (const controller of this.controllers.values()) {
-      controller.abort();
+      controller.abort(new DOMException('Session cleared', 'AbortError'));
     }
     this.controllers.clear();
 

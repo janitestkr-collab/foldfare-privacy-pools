@@ -1,20 +1,14 @@
 import {
   CryptoService,
-  DEPOSIT_SLIPPAGE_BPS,
   EMPTY_NOTE_DATA,
-  ENTRYPOINT_DEPOSIT_ABI,
   EvmAddressFieldConverter,
   EvmContextHashService,
-  EvmYieldRouterCodec,
   Groth16Prover,
   NoteComputationService,
-  PP_ROUTER_DEPOSIT_ABI,
   PoseidonHashService,
   ProofService,
   WitnessPreparationService,
-  YIELD_BPS_DENOMINATOR,
 } from '@0xbow/privacy-pools-v2-sdk';
-import { decodeFunctionData, encodeFunctionData } from 'viem';
 import {
   CONTRACTS,
   FIXED_DEPOSIT_VECTOR,
@@ -22,7 +16,6 @@ import {
   type StandardShareAmount,
 } from '../domain/constants.ts';
 import { validateDepositProofRange } from '../domain/decimal.ts';
-import { verifyUnsignedYieldPreview } from '../domain/guards.ts';
 import {
   createVerifiedMemoryArtifacts,
   type VerifiedDepositArtifacts,
@@ -194,97 +187,9 @@ export async function generateAndVerifySampleDepositProof(params: {
     );
   }
 
-  // Optional unsigned yield-deposit preview (wallet-free): only shown if SDK codec encode + re-decode matches 100%
-  let unsignedYieldSummary: UnsignedYieldDepositSummary | null = null;
-  if (params.quoteUnderlyingNeeded && params.quoteUnderlyingNeeded > 0n) {
-    try {
-      const maxUnderlyingIn =
-        (params.quoteUnderlyingNeeded * (YIELD_BPS_DENOMINATOR + DEPOSIT_SLIPPAGE_BPS) +
-          (YIELD_BPS_DENOMINATOR - 1n)) /
-        YIELD_BPS_DENOMINATOR;
-
-      const baseDepositData = encodeFunctionData({
-        abi: ENTRYPOINT_DEPOSIT_ABI,
-        functionName: 'deposit',
-        args: [
-          {
-            pA: [formatted.pA[0], formatted.pA[1]],
-            pB: [
-              [formatted.pB[0][0], formatted.pB[0][1]],
-              [formatted.pB[1][0], formatted.pB[1][1]],
-            ],
-            pC: [formatted.pC[0], formatted.pC[1]],
-            pubSignals: [
-              formatted.pubSignals[0],
-              formatted.pubSignals[1],
-              formatted.pubSignals[2],
-              formatted.pubSignals[3],
-            ],
-          },
-          noteData,
-          '0x',
-        ],
-      });
-
-      const codec = new EvmYieldRouterCodec({ nativeMode: false });
-      const yieldTx = await codec.encodeDepositExactShares(
-        {
-          to: CONTRACTS.entrypoint,
-          data: baseDepositData,
-          value: '0x0',
-        },
-        {
-          deployment: {
-            router: CONTRACTS.ppRouter,
-            shareToken: CONTRACTS.ppUSDT,
-            shareDecimals: 18,
-            underlying: CONTRACTS.usdt,
-            underlyingDecimals: 18,
-            underlyingSymbol: 'USDT',
-          },
-          sharesValue: value,
-          maxUnderlyingIn,
-        }
-      );
-
-      const decoded = decodeFunctionData({
-        abi: PP_ROUTER_DEPOSIT_ABI,
-        data: yieldTx.data,
-      });
-
-      if (decoded.functionName === 'depositExactShares' && decoded.args) {
-        const [decodedProof, , , decodedMaxIn] = decoded.args;
-        const verified = verifyUnsignedYieldPreview({
-          expectedRouter: CONTRACTS.ppRouter,
-          expectedShares: value,
-          expectedMaxUnderlyingIn: maxUnderlyingIn,
-          expectedPublicSignals: formatted.pubSignals,
-          txTo: yieldTx.to,
-          decodedFunctionName: decoded.functionName,
-          decodedSharesFromSignals: decodedProof.pubSignals[2],
-          decodedMaxUnderlyingIn: decodedMaxIn,
-          decodedPublicSignals: decodedProof.pubSignals,
-        });
-
-        if (verified.ok) {
-          unsignedYieldSummary = {
-            router: CONTRACTS.ppRouter,
-            functionName: 'depositExactShares',
-            sharesAtomic: value.toString(),
-            underlyingNeededAtomic: params.quoteUnderlyingNeeded.toString(),
-            maxUnderlyingInAtomic: maxUnderlyingIn.toString(),
-            commitment: commitmentHex,
-            verifiedRoundTrip: true,
-            warning:
-              'Unsigned preview only. Ephemeral keys are discarded and no raw tx or approval is exported; do not use for real funds.',
-          };
-        }
-      }
-    } catch {
-      // Per §3.2: hide optional unsigned yield deposit preview if wallet-free path fails
-      unsignedYieldSummary = null;
-    }
-  }
+  // Per §3.2 (Finding 08): unsigned yield deposit summary is hidden unless a real
+  // wallet-free session.yieldFor(...).deposit.prepareYieldDeposit + ASP ciphertext flow succeeds.
+  const unsignedYieldSummary: UnsignedYieldDepositSummary | null = null;
 
   return {
     mode: params.mode,

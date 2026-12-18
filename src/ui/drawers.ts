@@ -1,15 +1,18 @@
 import type { ComparisonResult } from '../domain/comparison.ts';
 import {
-  CONTRACTS,
   ENDPOINTS,
   type PublicDataSnapshot,
   type RateObservation,
   type StandardShareAmount,
 } from '../domain/constants.ts';
 import { formatAaveRayApr, formatExactUnits } from '../domain/decimal.ts';
+import type { SnapshotPresentation } from '../domain/guards.ts';
 import {
+  buildReviewerSlipPreview,
   describeInferenceRisks,
+  normalizeSelectedDisclosures,
   type DisclosableFieldKey,
+  type ReviewerAllFields,
   type ReviewerCopyPayload,
   type ReviewerVerificationResult,
 } from '../domain/reviewer-copy.ts';
@@ -20,10 +23,11 @@ import type { OnChainVerifierCheckResult } from '../services/verifier-rpc.ts';
 export interface DrawersState {
   readonly openDrawers: Record<'refresh' | 'proof' | 'stealth' | 'reviewer', boolean>;
   readonly snapshot: PublicDataSnapshot;
+  readonly presentation: SnapshotPresentation;
   readonly shareAmount: StandardShareAmount;
   readonly observation: RateObservation;
   readonly comparison: ComparisonResult;
-  readonly isStaleLive: boolean;
+  readonly reviewerFields: ReviewerAllFields | null;
   readonly refreshBusy: boolean;
   readonly refreshStatus: string | null;
   readonly refreshError: string | null;
@@ -33,9 +37,13 @@ export interface DrawersState {
   readonly proofStage: string | null;
   readonly proofError: string | null;
   readonly proofOutput: SampleDepositProofOutput | null;
+  readonly proofMatchesCurrent: boolean;
   readonly verifierBusy: boolean;
   readonly verifierResult: OnChainVerifierCheckResult | null;
+  readonly verifierMatchesCurrent: boolean;
   readonly verifierError: string | null;
+  readonly displayedVerifierAddress: `0x${string}`;
+  readonly displayedVerifierSourceNote: string;
 
   readonly stealthState: StealthPreviewState | null;
 
@@ -128,16 +136,10 @@ export function renderDrawers(
 
   // 1. Refresh Public Data Drawer
   {
-    const hint =
-      state.snapshot.source === 'live'
-        ? state.isStaleLive
-          ? 'Stale (>60s)'
-          : `Block ${state.snapshot.blockNumber.toString()}`
-        : 'Replay snapshot';
     const { details, body } = buildDrawer(
       'drawer-refresh',
       'Refresh public data',
-      hint,
+      state.presentation.drawerHint,
       state.openDrawers.refresh,
       (open) => handlers.onDrawerToggle('refresh', open)
     );
@@ -153,9 +155,27 @@ export function renderDrawers(
     );
 
     const list = el('ul', 'drawer-list');
-    list.appendChild(el('li', undefined, `BNB Chain RPC: ${ENDPOINTS.rpc} (pinned block hash checked before and after reads, dynamic PoolVault.depositVerifier())`));
-    list.appendChild(el('li', undefined, `ASP public API: ${ENDPOINTS.asp} (public key, entrypoints, association-set root, ppUSDT rate history first page)`));
-    list.appendChild(el('li', undefined, `Relayer public API: ${ENDPOINTS.relayer} (/v1/details/evm/56 and uncommitted commit=false swap quotes for 10 & 100 ppUSDT)`));
+    list.appendChild(
+      el(
+        'li',
+        undefined,
+        `BNB Chain RPC: ${ENDPOINTS.rpc} (pinned block hash checked before and after reads, dynamic PoolVault.depositVerifier())`
+      )
+    );
+    list.appendChild(
+      el(
+        'li',
+        undefined,
+        `ASP public API: ${ENDPOINTS.asp} (public key, entrypoints, association-set root, ppUSDT rate history first page)`
+      )
+    );
+    list.appendChild(
+      el(
+        'li',
+        undefined,
+        `Relayer public API: ${ENDPOINTS.relayer} (/v1/details/evm/56 and uncommitted commit=false swap quotes for 10 & 100 ppUSDT)`
+      )
+    );
     body.appendChild(list);
 
     const actions = el('div', 'drawer-actions');
@@ -177,26 +197,41 @@ export function renderDrawers(
       body.appendChild(el('div', 'status-block', state.refreshStatus));
     }
 
+    if (state.presentation.verdictHeldReason) {
+      body.appendChild(el('div', 'status-block is-error', state.presentation.verdictHeldReason));
+    }
     for (const warning of state.refreshWarnings) {
       body.appendChild(el('div', 'status-block is-error', warning));
     }
 
     const dl = el('dl', 'kv-list');
-    appendKv(dl, 'Data mode', state.snapshot.source === 'live' ? (state.isStaleLive ? 'Live (stale >60s)' : 'Live (within 60s freshness)') : 'Dec 18 Replay');
-    appendKv(dl, 'Pinned block', `${state.snapshot.blockNumber.toString()} (${state.snapshot.blockTimestamp})`);
+    appendKv(dl, 'Data mode', state.presentation.dataModeLabel);
+    appendKv(
+      dl,
+      'Pinned block',
+      `${state.snapshot.blockNumber.toString()} (${state.snapshot.blockTimestamp})`
+    );
     appendKv(dl, 'Block hash', state.snapshot.blockHash, true);
-    appendKv(dl, 'PoolVault.depositVerifier()', state.snapshot.depositVerifier, true);
+    appendKv(dl, 'PoolVault.depositVerifier()', state.displayedVerifierAddress, true);
+    appendKv(dl, 'Verifier source', state.displayedVerifierSourceNote);
     appendKv(
       dl,
       'ASP root sync',
       state.snapshot.aspRootsMatch
         ? 'Registry matches ASP (No membership claim)'
-        : 'Mismatch (live verdict held)'
+        : 'Mismatch (live verdict & export held)'
     );
     appendKv(
       dl,
       'Route checks',
-      `approvedZaps=${String(state.snapshot.zapApproved)}, swapsSupported=${String(state.snapshot.swapsSupported)}, routerInProcessors=${String(state.snapshot.routerInProcessors)}`
+      `ppUSDT enabled=${String(state.snapshot.ppUsdtEnabled)}, approvedZaps=${String(state.snapshot.zapApproved)}, swapsSupported=${String(state.snapshot.swapsSupported)}, routerInProcessors=${String(state.snapshot.routerInProcessors)}`
+    );
+    appendKv(
+      dl,
+      'Entrypoint maxRelayFee',
+      state.snapshot.maxRelayFeeShares === 0n
+        ? '0 (unlimited)'
+        : `${formatExactUnits(state.snapshot.maxRelayFeeShares, 18)} ppUSDT`
     );
     appendKv(
       dl,
@@ -220,12 +255,16 @@ export function renderDrawers(
 
   // 2. Verify Sample Deposit Proof Drawer
   {
-    const hint = state.verifierResult
-      ? state.verifierResult.validProofAccepted && !state.verifierResult.tamperedValueAccepted
+    const activeProof = state.proofMatchesCurrent ? state.proofOutput : null;
+    const activeVerifier =
+      state.proofMatchesCurrent && state.verifierMatchesCurrent ? state.verifierResult : null;
+
+    const hint = activeVerifier
+      ? activeVerifier.validProofAccepted && !activeVerifier.tamperedValueAccepted
         ? 'Verifier: true / +1 false'
         : 'Verifier checked'
-      : state.proofOutput?.localVerified
-        ? `Local verified (${state.proofOutput.durationMs} ms)`
+      : activeProof?.localVerified
+        ? `Local verified (${activeProof.durationMs} ms)`
         : 'Same-origin Worker';
 
     const { details, body } = buildDrawer(
@@ -248,15 +287,20 @@ export function renderDrawers(
     const proveBtn = el(
       'button',
       'action-btn',
-      state.proofBusy ? 'Generating Groth16 proof…' : 'Generate & verify sample proof'
+      state.proofBusy
+        ? 'Generating Groth16 proof…'
+        : state.verifierBusy
+          ? 'Locked while verifying…'
+          : 'Generate & verify sample proof'
     );
     proveBtn.id = 'btn-generate-proof';
     proveBtn.type = 'button';
-    proveBtn.disabled = state.proofBusy;
+    // Finding 02: lock regenerate while verifying on-chain as well as while proving
+    proveBtn.disabled = state.proofBusy || state.verifierBusy;
     proveBtn.addEventListener('click', handlers.onGenerateProof);
     actions.appendChild(proveBtn);
 
-    if (state.proofOutput && state.proofOutput.localVerified) {
+    if (activeProof && activeProof.localVerified) {
       const checkChainBtn = el(
         'button',
         'secondary-btn',
@@ -277,8 +321,8 @@ export function renderDrawers(
       body.appendChild(el('div', 'status-block is-error', state.proofError));
     }
 
-    if (state.proofOutput) {
-      const out = state.proofOutput;
+    if (activeProof) {
+      const out = activeProof;
       const dl = el('dl', 'kv-list');
       dl.id = 'proof-results-list';
       appendKv(dl, 'Circuit SHA-256', 'deposit.wasm, groth16_pkey.zkey, groth16_vkey.json verified');
@@ -300,19 +344,20 @@ export function renderDrawers(
       appendKv(dl, 'Public context', out.context, true);
       body.appendChild(dl);
 
+      // Finding 12: distinguish observed verifier address/block from live pinned verification block
       body.appendChild(
         el(
           'p',
           'drawer-copy',
-          `Before checking on-chain: clicking "Check public proof on BNB Chain" sends only the public proof coordinates and public signals above (plus standard network IP metadata) via read-only eth_call to ${state.snapshot.depositVerifier}. You can stop at local verification.`
+          `Before checking on-chain: clicking "Check public proof on BNB Chain" pins one BNB Chain hex block tag, queries PoolVault.depositVerifier() (last observed: ${state.displayedVerifierAddress}, ${state.displayedVerifierSourceNote}), and sends only the public proof coordinates and public signals above (plus standard network IP metadata) via two read-only eth_call checks at that same pinned block. You can stop at local verification.`
         )
       );
 
       if (state.verifierError) {
         body.appendChild(el('div', 'status-block is-error', state.verifierError));
       }
-      if (state.verifierResult) {
-        const vr = state.verifierResult;
+      if (activeVerifier) {
+        const vr = activeVerifier;
         const vBlock = el(
           'div',
           vr.validProofAccepted && !vr.tamperedValueAccepted
@@ -320,10 +365,14 @@ export function renderDrawers(
             : 'status-block is-error'
         );
         vBlock.id = 'verifier-result-box';
-        vBlock.textContent = `Live verifier · Example note (${vr.verifierAddress}): original proof = ${String(vr.validProofAccepted)}; value + 1 (${vr.tamperedValueAtomic}) = ${String(vr.tamperedValueAccepted)}. No transaction broadcast.`;
+        const changedNote = vr.verifierAddressChanged
+          ? ' Verifier address updated from snapshot observation.'
+          : '';
+        vBlock.textContent = `Live verifier · Example note (${vr.verifierAddress}, resolved & checked at pinned block ${vr.blockNumber.toString()} / ${vr.blockTag}): original proof = ${String(vr.validProofAccepted)}; value + 1 (${vr.tamperedValueAtomic}) = ${String(vr.tamperedValueAccepted)}.${changedNote} No transaction broadcast.`;
         body.appendChild(vBlock);
       }
 
+      // Finding 08: unsignedYieldSummary is only rendered if real wallet-free prepareYieldDeposit succeeds
       if (out.unsignedYieldSummary) {
         const u = out.unsignedYieldSummary;
         body.appendChild(el('hr', 'sub-divider'));
@@ -387,10 +436,11 @@ export function renderDrawers(
 
   // 4. Reviewer Copy & Offline Verifier Drawer
   {
+    const normalizedSelected = normalizeSelectedDisclosures(state.selectedDisclosures);
     const { details, body } = buildDrawer(
       'drawer-reviewer',
       'Reviewer copy & offline verifier',
-      `${state.selectedDisclosures.length} of 7 fields`,
+      `${normalizedSelected.length} of 7 fields`,
       state.openDrawers.reviewer,
       (open) => handlers.onDrawerToggle('reviewer', open)
     );
@@ -419,7 +469,7 @@ export function renderDrawers(
       const input = el('input');
       input.type = 'checkbox';
       input.id = `chk-disclose-${f.key}`;
-      input.checked = state.selectedDisclosures.includes(f.key);
+      input.checked = normalizedSelected.includes(f.key);
       input.addEventListener('change', () => {
         handlers.onToggleDisclosureField(f.key, input.checked);
       });
@@ -429,16 +479,42 @@ export function renderDrawers(
     }
     body.appendChild(grid);
 
-    const risks = describeInferenceRisks(state.selectedDisclosures);
+    // Pre-save preview of exact values to be disclosed (Finding 04)
+    if (state.reviewerFields && normalizedSelected.length > 0 && state.presentation.canSaveReviewerCopy) {
+      const preview = buildReviewerSlipPreview({
+        selected: normalizedSelected,
+        fields: state.reviewerFields,
+        blockNumber: state.snapshot.blockNumber,
+      });
+      const previewDl = el('dl', 'kv-list');
+      previewDl.id = 'reviewer-presave-preview';
+      for (const line of preview.lines) {
+        appendKv(previewDl, `Will disclose (${line.label})`, line.value, line.key !== 'route');
+      }
+      body.appendChild(previewDl);
+    }
+
+    const risks = describeInferenceRisks(normalizedSelected);
     const riskBlock = el('div', 'status-block');
+    riskBlock.id = 'reviewer-risk-block';
     riskBlock.textContent = risks.join(' ');
     body.appendChild(riskBlock);
+
+    if (state.presentation.verdictHeldReason) {
+      body.appendChild(
+        el(
+          'div',
+          'status-block is-error',
+          `Export locked: ${state.presentation.verdictHeldReason}`
+        )
+      );
+    }
 
     body.appendChild(
       el(
         'p',
         'drawer-copy',
-        'Boundary before export: Clear wipes browser memory, workers, and object URLs, but cannot physically erase files already saved to disk, copied to the clipboard, or already sent over RPC.'
+        'Boundary before export: Clear wipes browser memory, workers, and object URLs, but cannot physically erase files already saved to disk, data already written to the system clipboard, or requests already sent over RPC.'
       )
     );
 
@@ -446,7 +522,10 @@ export function renderDrawers(
     const saveBtn = el('button', 'action-btn', 'Save reviewer copy');
     saveBtn.id = 'btn-save-reviewer-copy';
     saveBtn.type = 'button';
-    saveBtn.disabled = state.selectedDisclosures.length === 0 || !state.comparison.ok;
+    saveBtn.disabled =
+      normalizedSelected.length === 0 ||
+      !state.comparison.ok ||
+      !state.presentation.canSaveReviewerCopy;
     saveBtn.addEventListener('click', handlers.onBuildAndSaveReviewerCopy);
     actions.appendChild(saveBtn);
 
@@ -459,18 +538,25 @@ export function renderDrawers(
     body.appendChild(actions);
 
     if (state.reviewerStatus) {
-      body.appendChild(el('div', 'status-block', state.reviewerStatus));
+      const statusBox = el('div', 'status-block', state.reviewerStatus);
+      statusBox.id = 'reviewer-status-box';
+      body.appendChild(statusBox);
     }
 
     if (state.reviewerPayload) {
       const dl = el('dl', 'kv-list');
+      dl.id = 'reviewer-saved-summary';
       appendKv(dl, 'Merkle root', state.reviewerPayload.root, true);
       appendKv(
         dl,
         'Disclosed fields',
         state.reviewerPayload.disclosedFields.map((f) => f.key).join(', ')
       );
-      appendKv(dl, 'Omitted fields', `${state.reviewerPayload.omittedFieldCount} excluded (0 salts exported)`);
+      appendKv(
+        dl,
+        'Omitted fields',
+        `${state.reviewerPayload.omittedFieldCount} excluded (0 salts exported)`
+      );
       body.appendChild(dl);
     }
 
@@ -530,7 +616,7 @@ export function buildReviewerFieldsFromState(params: {
   readonly snapshot: PublicDataSnapshot;
   readonly observation: RateObservation;
   readonly comparison: ComparisonResult;
-}) {
+}): ReviewerAllFields {
   if (!params.comparison.ok) {
     throw new Error('Cannot build reviewer copy without a valid comparison.');
   }

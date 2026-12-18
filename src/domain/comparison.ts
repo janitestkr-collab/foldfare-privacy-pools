@@ -87,7 +87,11 @@ export function computeNetShares(
       message: 'Relay fee estimate cannot be negative.',
     };
   }
-  if (maxRelayFeeShares !== undefined && relayFeeShares > maxRelayFeeShares) {
+  if (
+    maxRelayFeeShares !== undefined &&
+    maxRelayFeeShares > 0n &&
+    relayFeeShares > maxRelayFeeShares
+  ) {
     return {
       ok: false,
       reasonCode: 'RELAY_FEE_EXCEEDS_MAX',

@@ -3,14 +3,16 @@ import { evaluateSnapshotComparison } from './domain/comparison.ts';
 import {
   ENDPOINTS,
   REPLAY_SNAPSHOT,
+  UNIT,
   type PublicDataSnapshot,
   type StandardShareAmount,
 } from './domain/constants.ts';
-import { isQuoteFresh } from './domain/guards.ts';
+import { deriveSnapshotPresentation } from './domain/guards.ts';
 import { SessionLifecycle } from './domain/lifecycle.ts';
 import {
   DEFAULT_DISCLOSED_FIELDS,
   createReviewerCopy,
+  normalizeSelectedDisclosures,
   verifyReviewerCopy,
   type DisclosableFieldKey,
   type ReviewerCopyPayload,
@@ -45,6 +47,12 @@ interface UndoEntry {
   readonly slipOpen: boolean;
 }
 
+interface ProofBinding {
+  readonly shareAmount: StandardShareAmount;
+  readonly snapshotKey: string;
+  readonly commitment: string;
+}
+
 interface AppState {
   snapshot: PublicDataSnapshot;
   shareAmount: StandardShareAmount;
@@ -61,9 +69,16 @@ interface AppState {
   proofStage: string | null;
   proofError: string | null;
   proofOutput: SampleDepositProofOutput | null;
+  proofBinding: ProofBinding | null;
   verifierBusy: boolean;
   verifierResult: OnChainVerifierCheckResult | null;
+  verifierBinding: ProofBinding | null;
   verifierError: string | null;
+  resolvedVerifierOverride: {
+    readonly address: `0x${string}`;
+    readonly blockNumber: bigint;
+    readonly snapshotKey: string;
+  } | null;
   stealthState: StealthPreviewState | null;
   selectedDisclosures: readonly DisclosableFieldKey[];
   reviewerPayload: ReviewerCopyPayload | null;
@@ -71,6 +86,23 @@ interface AppState {
   verifyInputJson: string;
   verifyExpectedRoot: string;
   verifyResult: ReviewerVerificationResult | null;
+}
+
+function getSnapshotKey(snapshot: PublicDataSnapshot): string {
+  return `${snapshot.source}:${snapshot.blockNumber.toString()}:${snapshot.blockHash.toLowerCase()}:${snapshot.depositVerifier.toLowerCase()}`;
+}
+
+function disclosuresEqual(
+  a: readonly DisclosableFieldKey[],
+  b: readonly DisclosableFieldKey[]
+): boolean {
+  const na = normalizeSelectedDisclosures(a);
+  const nb = normalizeSelectedDisclosures(b);
+  if (na.length !== nb.length) return false;
+  for (let i = 0; i < na.length; i++) {
+    if (na[i] !== nb[i]) return false;
+  }
+  return true;
 }
 
 function createInitialState(): AppState {
@@ -95,9 +127,12 @@ function createInitialState(): AppState {
     proofStage: null,
     proofError: null,
     proofOutput: null,
+    proofBinding: null,
     verifierBusy: false,
     verifierResult: null,
+    verifierBinding: null,
     verifierError: null,
+    resolvedVerifierOverride: null,
     stealthState: null,
     selectedDisclosures: [...DEFAULT_DISCLOSED_FIELDS],
     reviewerPayload: null,
@@ -111,6 +146,9 @@ function createInitialState(): AppState {
 let state: AppState = createInitialState();
 let activeWorker: Worker | null = null;
 let freshnessInterval: ReturnType<typeof setInterval> | null = null;
+let lastRenderedFreshLive = false;
+let announceSeq = 0;
+let pendingAnnounceRaf: number | null = null;
 
 const receiptMount = document.getElementById('receipt-mount')!;
 const drawersMount = document.getElementById('drawers-mount')!;
@@ -123,10 +161,24 @@ const toggleSlipBtn = document.getElementById('btn-toggle-slip') as HTMLButtonEl
 const clearHeaderBtn = document.getElementById('btn-clear-header') as HTMLButtonElement;
 const announcerEl = document.getElementById('sr-announcer')!;
 
-function announce(message: string): void {
+function cancelPendingAnnouncement(): void {
+  announceSeq += 1;
+  if (pendingAnnounceRaf !== null) {
+    cancelAnimationFrame(pendingAnnounceRaf);
+    pendingAnnounceRaf = null;
+  }
+}
+
+function announce(message: string, expectedWipeGen?: number): void {
+  cancelPendingAnnouncement();
+  const capturedSeq = announceSeq;
+  const capturedWipeGen = expectedWipeGen ?? lifecycle.getWipeGeneration();
   announcerEl.textContent = '';
-  // Force screen reader re-announcement without stale content
-  requestAnimationFrame(() => {
+  pendingAnnounceRaf = requestAnimationFrame(() => {
+    pendingAnnounceRaf = null;
+    if (capturedSeq !== announceSeq || lifecycle.getWipeGeneration() !== capturedWipeGen) {
+      return;
+    }
     announcerEl.textContent = message;
   });
 }
@@ -143,7 +195,9 @@ const lifecycle = new SessionLifecycle({
     terminateWorker();
   },
   onResetStateAndDom: () => {
+    cancelPendingAnnouncement();
     state = createInitialState();
+    lastRenderedFreshLive = false;
     announcerEl.textContent = '';
     // Clear any residual DOM inputs/selects before re-render
     const inputs = document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
@@ -160,6 +214,30 @@ const lifecycle = new SessionLifecycle({
   },
 });
 
+// Single cancel/clear helper for both proof & on-chain verifier channels (Finding 02)
+function cancelAndClearProofAndVerifier(): void {
+  terminateWorker();
+  lifecycle.cancelOperation('proof');
+  lifecycle.cancelOperation('verifier');
+  state.proofBusy = false;
+  state.proofStage = null;
+  state.proofError = null;
+  state.proofOutput = null;
+  state.proofBinding = null;
+  state.verifierBusy = false;
+  state.verifierResult = null;
+  state.verifierBinding = null;
+  state.verifierError = null;
+}
+
+// Single invalidation helper for reviewer copy & in-flight save/copy (Findings 01 & 04)
+function invalidateReviewerCopy(): void {
+  lifecycle.cancelOperation('reviewer-save');
+  lifecycle.cancelOperation('reviewer-copy');
+  state.reviewerPayload = null;
+  state.reviewerStatus = null;
+}
+
 function getSelectedObservation() {
   return (
     state.snapshot.observations.find((o) => o.id === state.observationId) ??
@@ -167,9 +245,23 @@ function getSelectedObservation() {
   );
 }
 
-function isLiveStale(): boolean {
-  if (state.snapshot.source !== 'live') return false;
-  return !isQuoteFresh(state.snapshot.observedAtMs);
+function isProofBoundToCurrent(): boolean {
+  if (!state.proofOutput || !state.proofBinding) return false;
+  return (
+    state.proofBinding.shareAmount === state.shareAmount &&
+    state.proofBinding.snapshotKey === getSnapshotKey(state.snapshot) &&
+    state.proofBinding.commitment === state.proofOutput.commitment &&
+    BigInt(state.proofOutput.valueAtomic) === BigInt(state.shareAmount) * UNIT
+  );
+}
+
+function isVerifierBoundToCurrent(): boolean {
+  if (!state.verifierResult || !state.verifierBinding || !isProofBoundToCurrent()) return false;
+  return (
+    state.verifierBinding.shareAmount === state.shareAmount &&
+    state.verifierBinding.snapshotKey === getSnapshotKey(state.snapshot) &&
+    state.verifierBinding.commitment === state.proofOutput!.commitment
+  );
 }
 
 function pushUndoSnapshot(): void {
@@ -208,22 +300,26 @@ function syncDateSelect(): void {
 function renderAll(): void {
   const observation = getSelectedObservation();
   const quote = state.snapshot.quotes[state.shareAmount];
-  const stale = isLiveStale();
-  const mode =
-    state.snapshot.source === 'live' && !stale && state.snapshot.aspRootsMatch
-      ? 'live'
-      : 'replay';
+  const presentation = deriveSnapshotPresentation({ snapshot: state.snapshot });
+  lastRenderedFreshLive = presentation.isFreshLive;
 
   const comparison = evaluateSnapshotComparison({
     quote,
     observation,
-    mode,
+    mode: presentation.comparisonMode,
+    maxRelayFeeShares: state.snapshot.maxRelayFeeShares,
   });
 
-  headerContextEl.textContent =
-    state.snapshot.source === 'live' && !stale
-      ? `${observation.shortDate} reference · Live block ${state.snapshot.blockNumber.toString()}`
-      : `${observation.shortDate} reference · Dec 18 replay`;
+  const reviewerFields =
+    comparison.ok && !presentation.verdictLocked
+      ? buildReviewerFieldsFromState({
+          snapshot: state.snapshot,
+          observation,
+          comparison,
+        })
+      : null;
+
+  headerContextEl.textContent = `${observation.shortDate} reference · ${presentation.headerSuffix}`;
 
   primaryCompareBtn.textContent =
     state.shareAmount === 10 ? 'Compare 100 shares' : 'Compare 10 shares';
@@ -233,14 +329,18 @@ function renderAll(): void {
   resetBtn.disabled = isDefaultComparison();
   toggleSlipBtn.setAttribute('aria-pressed', state.slipOpen ? 'true' : 'false');
 
+  const normalizedDisclosures = normalizeSelectedDisclosures(state.selectedDisclosures);
+
   renderReceipt(receiptMount, {
     snapshot: state.snapshot,
     shareAmount: state.shareAmount,
     observation,
     comparison,
+    presentation,
+    selectedDisclosures: normalizedDisclosures,
+    reviewerFields,
     foldOpen: state.foldOpen,
     slipOpen: state.slipOpen,
-    isStaleLive: stale,
     onToggleFold: () => {
       lifecycle.touchActivity();
       pushUndoSnapshot();
@@ -254,13 +354,27 @@ function renderAll(): void {
     },
   });
 
+  const currentSnapshotKey = getSnapshotKey(state.snapshot);
+  const override =
+    state.resolvedVerifierOverride &&
+    state.resolvedVerifierOverride.snapshotKey === currentSnapshotKey
+      ? state.resolvedVerifierOverride
+      : null;
+  const displayedVerifierAddress = override ? override.address : state.snapshot.depositVerifier;
+  const displayedVerifierSourceNote = override
+    ? `resolved live from PoolVault.depositVerifier() at pinned block ${override.blockNumber.toString()}`
+    : state.snapshot.source === 'live'
+      ? `queried from PoolVault.depositVerifier() at live block ${state.snapshot.blockNumber.toString()}`
+      : `recorded from Dec 18 replay block ${state.snapshot.blockNumber.toString()} (re-queried live on check)`;
+
   const drawersState: DrawersState = {
     openDrawers: state.openDrawers,
     snapshot: state.snapshot,
+    presentation,
     shareAmount: state.shareAmount,
     observation,
     comparison,
-    isStaleLive: stale,
+    reviewerFields,
     refreshBusy: state.refreshBusy,
     refreshStatus: state.refreshStatus,
     refreshError: state.refreshError,
@@ -269,11 +383,15 @@ function renderAll(): void {
     proofStage: state.proofStage,
     proofError: state.proofError,
     proofOutput: state.proofOutput,
+    proofMatchesCurrent: isProofBoundToCurrent(),
     verifierBusy: state.verifierBusy,
     verifierResult: state.verifierResult,
+    verifierMatchesCurrent: isVerifierBoundToCurrent(),
     verifierError: state.verifierError,
+    displayedVerifierAddress,
+    displayedVerifierSourceNote,
     stealthState: state.stealthState,
-    selectedDisclosures: state.selectedDisclosures,
+    selectedDisclosures: normalizedDisclosures,
     reviewerPayload: state.reviewerPayload,
     reviewerStatus: state.reviewerStatus,
     verifyInputJson: state.verifyInputJson,
@@ -303,9 +421,8 @@ function renderAll(): void {
       const set = new Set(state.selectedDisclosures);
       if (checked) set.add(field);
       else set.delete(field);
-      state.selectedDisclosures = [...set];
-      state.reviewerPayload = null;
-      state.reviewerStatus = null;
+      state.selectedDisclosures = normalizeSelectedDisclosures([...set]);
+      invalidateReviewerCopy();
       renderAll();
     },
     onBuildAndSaveReviewerCopy: () => {
@@ -318,6 +435,12 @@ function renderAll(): void {
       lifecycle.touchActivity();
       state.verifyInputJson = jsonText;
       state.verifyExpectedRoot = expectedRoot;
+      // Finding 09: immediately clear offline verify status and cancel in-flight verification on any edit
+      lifecycle.cancelOperation('reviewer-verify');
+      if (state.verifyResult !== null) {
+        state.verifyResult = null;
+        document.getElementById('reviewer-verify-result')?.remove();
+      }
     },
     onRunOfflineVerifier: () => {
       void handleRunOfflineVerifier();
@@ -335,25 +458,46 @@ async function handleRefreshLive(): Promise<void> {
 
   try {
     const result = await fetchLivePublicSnapshot({ signal: ticket.signal });
-    if (!ticket.isCurrent()) return;
+    if (!ticket.isCurrent() || lifecycle.getWipeGeneration() !== ticket.wipeGen) return;
 
     state.snapshot = result.snapshot;
+    state.resolvedVerifierOverride = null;
     if (!result.snapshot.observations.some((o) => o.id === state.observationId)) {
       state.observationId = result.snapshot.observations[0]!.id;
     }
+    cancelAndClearProofAndVerifier();
+    invalidateReviewerCopy();
+
+    const presentation = deriveSnapshotPresentation({ snapshot: state.snapshot });
     state.refreshWarnings = result.warnings;
-    state.refreshStatus = `Fetched live BNB Chain block ${result.snapshot.blockNumber.toString()} (both 10 & 100 ppUSDT quotes, block hash parity verified).`;
+    state.refreshStatus = presentation.verdictLocked
+      ? `Fetched block ${result.snapshot.blockNumber.toString()}, but live verdict is held due to safety checks.`
+      : `Fetched live BNB Chain block ${result.snapshot.blockNumber.toString()} (both 10 & 100 ppUSDT quotes, block hash parity verified).`;
     state.refreshError = null;
-    announce(`Live public data loaded at block ${result.snapshot.blockNumber.toString()}.`);
+    announce(
+      presentation.verdictLocked
+        ? `Public data loaded at block ${result.snapshot.blockNumber.toString()}; live verdict held.`
+        : `Live public data loaded at block ${result.snapshot.blockNumber.toString()}.`,
+      ticket.wipeGen
+    );
   } catch (err) {
-    if (!ticket.isCurrent()) return;
-    state.refreshError = `Live refresh failed; staying on last verified snapshot. ${
+    if (!ticket.isCurrent() || lifecycle.getWipeGeneration() !== ticket.wipeGen) return;
+    // Finding 05: clear Live status on 429/error by restoring pinned Dec 18 replay snapshot (block 140008501)
+    state.snapshot = REPLAY_SNAPSHOT;
+    state.resolvedVerifierOverride = null;
+    if (!REPLAY_SNAPSHOT.observations.some((o) => o.id === state.observationId)) {
+      state.observationId = REPLAY_SNAPSHOT.observations[0]!.id;
+    }
+    cancelAndClearProofAndVerifier();
+    invalidateReviewerCopy();
+    state.refreshWarnings = [];
+    state.refreshError = `Live refresh failed; restored pinned Dec 18 replay (block ${REPLAY_SNAPSHOT.blockNumber.toString()}). ${
       err instanceof Error ? err.message : String(err)
     }`;
     state.refreshStatus = null;
-    announce('Live refresh failed; showing replay snapshot.');
+    announce('Live refresh failed; restored pinned Dec 18 replay snapshot.', ticket.wipeGen);
   } finally {
-    if (ticket.isCurrent()) {
+    if (ticket.isCurrent() && lifecycle.getWipeGeneration() === ticket.wipeGen) {
       state.refreshBusy = false;
       lifecycle.endOperation('refresh', ticket.signal);
       renderAll();
@@ -362,16 +506,17 @@ async function handleRefreshLive(): Promise<void> {
 }
 
 function handleGenerateProof(): void {
+  // Finding 02: lock regenerate while verifying on-chain
+  if (state.verifierBusy) return;
   lifecycle.touchActivity();
-  terminateWorker();
+  cancelAndClearProofAndVerifier();
 
+  const expectedShareAmount = state.shareAmount;
+  const expectedSnapshotKey = getSnapshotKey(state.snapshot);
   const ticket = lifecycle.beginOperation('proof');
   state.proofBusy = true;
   state.proofStage = 'Starting same-origin Groth16 Web Worker…';
   state.proofError = null;
-  state.proofOutput = null;
-  state.verifierResult = null;
-  state.verifierError = null;
   renderAll();
 
   const worker = new Worker(new URL('./workers/deposit-prover.worker.ts', import.meta.url), {
@@ -379,9 +524,15 @@ function handleGenerateProof(): void {
   });
   activeWorker = worker;
 
+  const isBoundCurrent = () =>
+    ticket.isCurrent() &&
+    lifecycle.getWipeGeneration() === ticket.wipeGen &&
+    state.shareAmount === expectedShareAmount &&
+    getSnapshotKey(state.snapshot) === expectedSnapshotKey;
+
   worker.addEventListener('message', (event: MessageEvent<ProverWorkerResponse>) => {
     const msg = event.data;
-    if (!msg || msg.gen !== ticket.gen || !ticket.isCurrent()) {
+    if (!msg || msg.gen !== ticket.gen || !isBoundCurrent()) {
       return;
     }
     if (msg.type === 'progress') {
@@ -395,23 +546,37 @@ function handleGenerateProof(): void {
       state.proofError = msg.message;
       lifecycle.endOperation('proof', ticket.signal);
       renderAll();
-      announce('Sample deposit proof failed.');
+      announce('Sample deposit proof failed.', ticket.wipeGen);
       return;
     }
     if (msg.type === 'result') {
+      if (BigInt(msg.output.valueAtomic) !== BigInt(expectedShareAmount) * UNIT) {
+        state.proofBusy = false;
+        state.proofStage = null;
+        state.proofError = 'Discarded proof whose public value did not match the selected share quantity.';
+        lifecycle.endOperation('proof', ticket.signal);
+        renderAll();
+        return;
+      }
       state.proofBusy = false;
       state.proofStage = null;
       state.proofOutput = msg.output;
+      state.proofBinding = {
+        shareAmount: expectedShareAmount,
+        snapshotKey: expectedSnapshotKey,
+        commitment: msg.output.commitment,
+      };
       lifecycle.endOperation('proof', ticket.signal);
       renderAll();
       announce(
-        `Sample deposit proof verified locally in ${msg.output.durationMs} milliseconds.`
+        `Sample deposit proof verified locally in ${msg.output.durationMs} milliseconds.`,
+        ticket.wipeGen
       );
     }
   });
 
   worker.addEventListener('error', (err) => {
-    if (!ticket.isCurrent()) return;
+    if (!isBoundCurrent()) return;
     state.proofBusy = false;
     state.proofStage = null;
     state.proofError = err.message || 'Prover Web Worker encountered an error.';
@@ -420,13 +585,13 @@ function handleGenerateProof(): void {
   });
 
   const quoteUnderlyingNeeded =
-    state.snapshot.quotes[state.shareAmount].quoteUnderlyingNeeded.toString();
+    state.snapshot.quotes[expectedShareAmount].quoteUnderlyingNeeded.toString();
 
   const request: ProverWorkerRequest = {
     type: 'prove',
     gen: ticket.gen,
     baseUrl: window.location.href,
-    shareAmount: state.shareAmount,
+    shareAmount: expectedShareAmount,
     mode: 'fresh-ephemeral',
     quoteUnderlyingNeededAtomic: quoteUnderlyingNeeded,
   };
@@ -434,37 +599,64 @@ function handleGenerateProof(): void {
 }
 
 async function handleCheckProofOnChain(): Promise<void> {
-  if (!state.proofOutput) return;
+  if (!isProofBoundToCurrent() || !state.proofOutput || !state.proofBinding || state.proofBusy) {
+    return;
+  }
   lifecycle.touchActivity();
+
+  const bound: ProofBinding = { ...state.proofBinding };
+  const proofToCheck = state.proofOutput;
+  const snapshotExpectedVerifier = state.snapshot.depositVerifier;
   const ticket = lifecycle.beginOperation('verifier');
+
   state.verifierBusy = true;
   state.verifierError = null;
   state.verifierResult = null;
+  state.verifierBinding = null;
   renderAll();
 
+  const isBoundCurrent = () =>
+    ticket.isCurrent() &&
+    lifecycle.getWipeGeneration() === ticket.wipeGen &&
+    state.shareAmount === bound.shareAmount &&
+    getSnapshotKey(state.snapshot) === bound.snapshotKey &&
+    state.proofOutput?.commitment === bound.commitment &&
+    state.proofBinding?.commitment === bound.commitment;
+
   try {
-    const formatted = deserializeChainProof(state.proofOutput.formattedProof);
+    const formatted = deserializeChainProof(proofToCheck.formattedProof);
+    if (formatted.pubSignals[2] !== BigInt(bound.shareAmount) * UNIT) {
+      throw new Error('Refused to send proof whose public value does not match active share amount.');
+    }
     const result = await checkDepositProofOnChain({
       rpcUrl: ENDPOINTS.rpc,
-      verifierAddress: state.snapshot.depositVerifier,
+      verifierAddress: snapshotExpectedVerifier,
       proof: formatted,
       signal: ticket.signal,
     });
-    if (!ticket.isCurrent()) return;
+    if (!isBoundCurrent()) return;
+
     state.verifierResult = result;
+    state.verifierBinding = bound;
+    state.resolvedVerifierOverride = {
+      address: result.verifierAddress,
+      blockNumber: result.verifierResolvedAtBlock,
+      snapshotKey: bound.snapshotKey,
+    };
     announce(
       result.validProofAccepted && !result.tamperedValueAccepted
-        ? 'Live BNB Chain verifier accepted the original proof and rejected value plus one.'
-        : 'Live verifier returned an unexpected result.'
+        ? `Live BNB Chain verifier accepted the original proof and rejected value plus one at block ${result.blockNumber.toString()}.`
+        : 'Live verifier returned an unexpected result.',
+      ticket.wipeGen
     );
   } catch (err) {
-    if (!ticket.isCurrent()) return;
+    if (!isBoundCurrent()) return;
     state.verifierError = `On-chain verifier call failed: ${
       err instanceof Error ? err.message : String(err)
     }`;
-    announce('On-chain verifier call failed.');
+    announce('On-chain verifier call failed.', ticket.wipeGen);
   } finally {
-    if (ticket.isCurrent()) {
+    if (ticket.isCurrent() && lifecycle.getWipeGeneration() === ticket.wipeGen) {
       state.verifierBusy = false;
       lifecycle.endOperation('verifier', ticket.signal);
       renderAll();
@@ -487,63 +679,137 @@ async function handleBuildAndSaveReviewerCopy(): Promise<void> {
   lifecycle.touchActivity();
   const observation = getSelectedObservation();
   const quote = state.snapshot.quotes[state.shareAmount];
+  const presentation = deriveSnapshotPresentation({ snapshot: state.snapshot });
+  if (!presentation.canSaveReviewerCopy) return;
+
+  const selected = normalizeSelectedDisclosures(state.selectedDisclosures);
+  if (selected.length === 0) return;
+
   const comparison = evaluateSnapshotComparison({
     quote,
     observation,
-    mode: state.snapshot.source === 'live' && !isLiveStale() ? 'live' : 'replay',
+    mode: presentation.comparisonMode,
+    maxRelayFeeShares: state.snapshot.maxRelayFeeShares,
   });
   if (!comparison.ok) return;
+
+  const boundShareAmount = state.shareAmount;
+  const boundSnapshotKey = getSnapshotKey(state.snapshot);
+  const boundObservationId = observation.id;
+  const ticket = lifecycle.beginOperation('reviewer-save');
+
+  const isStillValid = () =>
+    ticket.isCurrent() &&
+    lifecycle.getWipeGeneration() === ticket.wipeGen &&
+    state.shareAmount === boundShareAmount &&
+    getSnapshotKey(state.snapshot) === boundSnapshotKey &&
+    state.observationId === boundObservationId &&
+    disclosuresEqual(state.selectedDisclosures, selected);
 
   const fields = buildReviewerFieldsFromState({
     snapshot: state.snapshot,
     observation,
     comparison,
   });
-  const { payload, disposableBuffers } = await createReviewerCopy({
-    fields,
-    disclose: state.selectedDisclosures,
-  });
-  for (const buf of disposableBuffers) {
-    lifecycle.registerSensitiveBuffer(buf);
+
+  try {
+    const { payload, disposableBuffers } = await createReviewerCopy({
+      fields,
+      disclose: selected,
+      signal: ticket.signal,
+    });
+
+    // Always zero temporary salt buffers immediately after payload construction (Finding 01)
+    for (const buf of disposableBuffers) {
+      buf.fill(0);
+    }
+
+    if (!isStillValid()) return;
+
+    const json = JSON.stringify(payload, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+
+    if (!isStillValid()) return;
+    const url = URL.createObjectURL(blob);
+    lifecycle.registerObjectUrl(url);
+
+    if (!isStillValid()) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `foldfare-reviewer-copy-block-${state.snapshot.blockNumber.toString()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+
+    if (!isStillValid()) return;
+
+    state.reviewerPayload = payload;
+    state.verifyInputJson = json;
+    state.verifyExpectedRoot = payload.root;
+    state.verifyResult = null;
+    state.reviewerStatus = `Saved local reviewer copy (${payload.disclosedFields.length} disclosed fields; ${payload.omittedFieldCount} omitted).`;
+    renderAll();
+    announce('Reviewer copy saved locally.', ticket.wipeGen);
+  } catch {
+    // Aborted or superseded saves silently exit without touching DOM/ARIA
+  } finally {
+    lifecycle.endOperation('reviewer-save', ticket.signal);
   }
-
-  const json = JSON.stringify(payload, null, 2);
-  const blob = new Blob([json], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  lifecycle.registerObjectUrl(url);
-
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `foldfare-reviewer-copy-block-${state.snapshot.blockNumber.toString()}.json`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-
-  state.reviewerPayload = payload;
-  state.verifyInputJson = json;
-  state.verifyExpectedRoot = payload.root;
-  state.reviewerStatus = `Saved local reviewer copy (${payload.disclosedFields.length} disclosed fields; ${payload.omittedFieldCount} omitted).`;
-  renderAll();
-  announce('Reviewer copy saved locally.');
 }
 
 async function handleCopyReviewerJson(): Promise<void> {
   if (!state.reviewerPayload || !navigator.clipboard) return;
   lifecycle.touchActivity();
-  const text = JSON.stringify(state.reviewerPayload, null, 2);
-  await navigator.clipboard.writeText(text);
-  state.reviewerStatus = 'Copied reviewer copy JSON to clipboard.';
-  renderAll();
-  announce('Reviewer copy JSON copied.');
+
+  const payloadRef = state.reviewerPayload;
+  const ticket = lifecycle.beginOperation('reviewer-copy');
+  const text = JSON.stringify(payloadRef, null, 2);
+
+  try {
+    if (!ticket.isCurrent() || lifecycle.getWipeGeneration() !== ticket.wipeGen) return;
+    await navigator.clipboard.writeText(text);
+    if (
+      !ticket.isCurrent() ||
+      lifecycle.getWipeGeneration() !== ticket.wipeGen ||
+      state.reviewerPayload !== payloadRef
+    ) {
+      return;
+    }
+    state.reviewerStatus =
+      'Copied reviewer copy JSON to clipboard. Note: Clear wipes browser memory, not data already written to the system clipboard.';
+    renderAll();
+    announce('Reviewer copy JSON copied to clipboard.', ticket.wipeGen);
+  } catch {
+    if (
+      !ticket.isCurrent() ||
+      lifecycle.getWipeGeneration() !== ticket.wipeGen ||
+      state.reviewerPayload !== payloadRef
+    ) {
+      return;
+    }
+    state.reviewerStatus = 'Clipboard write was blocked by the browser.';
+    renderAll();
+  } finally {
+    lifecycle.endOperation('reviewer-copy', ticket.signal);
+  }
 }
 
 async function handleRunOfflineVerifier(): Promise<void> {
   lifecycle.touchActivity();
+  const ticket = lifecycle.beginOperation('reviewer-verify');
+  const inputJson = state.verifyInputJson;
+  const expectedRoot = state.verifyExpectedRoot;
+
+  let result: ReviewerVerificationResult;
   try {
-    const parsed = JSON.parse(state.verifyInputJson) as unknown;
-    state.verifyResult = await verifyReviewerCopy(parsed, state.verifyExpectedRoot);
+    const parsed = JSON.parse(inputJson) as unknown;
+    result = await verifyReviewerCopy(parsed, expectedRoot);
   } catch (err) {
-    state.verifyResult = {
+    result = {
       valid: false,
       root: null,
       expectedRootMatched: null,
@@ -551,40 +817,47 @@ async function handleRunOfflineVerifier(): Promise<void> {
       errors: [`Invalid JSON: ${err instanceof Error ? err.message : String(err)}`],
     };
   }
+
+  // Finding 01 & 09: verify ticket, wipe generation, and current inputs before DOM/state/ARIA
+  if (
+    !ticket.isCurrent() ||
+    lifecycle.getWipeGeneration() !== ticket.wipeGen ||
+    state.verifyInputJson !== inputJson ||
+    state.verifyExpectedRoot !== expectedRoot
+  ) {
+    lifecycle.endOperation('reviewer-verify', ticket.signal);
+    return;
+  }
+
+  state.verifyResult = result;
+  lifecycle.endOperation('reviewer-verify', ticket.signal);
   renderAll();
   announce(
-    state.verifyResult.valid
+    result.valid
       ? 'Offline reviewer copy verification passed.'
-      : 'Offline reviewer copy verification failed.'
+      : 'Offline reviewer copy verification failed.',
+    ticket.wipeGen
   );
 }
 
 // Primary interactive controls
 primaryCompareBtn.addEventListener('click', () => {
   lifecycle.touchActivity();
-  // Switching share quantity cancels any in-flight proof so stale proof never matches wrong share (T57)
-  if (state.proofBusy) {
-    terminateWorker();
-    const cancelTicket = lifecycle.beginOperation('proof');
-    lifecycle.endOperation('proof', cancelTicket.signal);
-    state.proofBusy = false;
-    state.proofStage = null;
-  }
+  cancelAndClearProofAndVerifier();
+  invalidateReviewerCopy();
   pushUndoSnapshot();
   state.shareAmount = state.shareAmount === 10 ? 100 : 10;
   state.foldOpen = state.shareAmount === 100;
-  state.proofOutput = null;
-  state.verifierResult = null;
-  state.reviewerPayload = null;
   renderAll();
   announce(`Switched comparison to ${state.shareAmount} ppUSDT.`);
 });
 
 dateSelectEl.addEventListener('change', () => {
   lifecycle.touchActivity();
+  cancelAndClearProofAndVerifier();
+  invalidateReviewerCopy();
   pushUndoSnapshot();
   state.observationId = Number(dateSelectEl.value);
-  state.reviewerPayload = null;
   renderAll();
   announce(`Changed reference date to ${getSelectedObservation().shortDate}.`);
 });
@@ -592,6 +865,8 @@ dateSelectEl.addEventListener('change', () => {
 undoBtn.addEventListener('click', () => {
   if (!state.lastUndo) return;
   lifecycle.touchActivity();
+  cancelAndClearProofAndVerifier();
+  invalidateReviewerCopy();
   const prev = state.lastUndo;
   state.lastUndo = null;
   state.shareAmount = prev.shareAmount;
@@ -604,13 +879,18 @@ undoBtn.addEventListener('click', () => {
 
 resetBtn.addEventListener('click', () => {
   lifecycle.touchActivity();
+  cancelAndClearProofAndVerifier();
+  invalidateReviewerCopy();
   pushUndoSnapshot();
   state.snapshot = REPLAY_SNAPSHOT;
+  state.resolvedVerifierOverride = null;
+  state.refreshError = null;
+  state.refreshStatus = null;
+  state.refreshWarnings = [];
   state.shareAmount = 10;
   state.observationId = REPLAY_SNAPSHOT.observations[0]!.id;
   state.foldOpen = false;
   state.slipOpen = false;
-  state.reviewerPayload = null;
   renderAll();
   announce('Reset to Dec 18 replay default.');
 });
@@ -650,10 +930,13 @@ for (const evt of ['pointerdown', 'keydown'] as const) {
   );
 }
 
-// Re-check 60s live freshness every 5s so stale live marker disappears automatically (T42)
+// Re-check 60s live freshness every 5s so stale live marker transitions cleanly to Expired observation (T42 / Finding 05)
 freshnessInterval = setInterval(() => {
-  if (state.snapshot.source === 'live' && isLiveStale()) {
-    renderAll();
+  if (state.snapshot.source === 'live') {
+    const presentation = deriveSnapshotPresentation({ snapshot: state.snapshot });
+    if (lastRenderedFreshLive && !presentation.isFreshLive) {
+      renderAll();
+    }
   }
 }, 5_000);
 void freshnessInterval;

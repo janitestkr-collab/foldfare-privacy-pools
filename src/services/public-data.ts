@@ -7,7 +7,7 @@ import {
   yieldDeploymentsFromDetails,
 } from '@0xbow/privacy-pools-v2-sdk';
 import { decodeFunctionResult, encodeFunctionData, parseAbi, type Abi } from 'viem';
-import { computeBufferShares } from '../domain/comparison.ts';
+import { computeNetShares } from '../domain/comparison.ts';
 import {
   BNB_CHAIN_ID,
   CONTRACTS,
@@ -30,6 +30,7 @@ import {
   assertRouterWiring,
   evaluateAspRootSync,
   fetchWithSingleRetry,
+  raceWithAbort,
   resolveSwapFeeFromQuoteOnly,
   sameAddress,
   sanitizeRateHistory,
@@ -46,7 +47,7 @@ const POOL_VAULT_READ_ABI = parseAbi([
 
 const ENTRYPOINT_READ_ABI = parseAbi([
   'function poolVault() view returns (address)',
-  'function assets(address) view returns (bool enabled, uint256 minDeposit, uint256 vettingFeeBPS, uint256 maxDeposit)',
+  'function assets(address) view returns (bool enabled, uint256 minAmount, uint256 vettingFeeBPS, uint256 maxRelayFee)',
 ]);
 
 const ASP_REGISTRY_READ_ABI = parseAbi([
@@ -74,6 +75,7 @@ function createHardenedHttpClient(signal?: AbortSignal, fetchImpl?: typeof fetch
   const doFetch = fetchImpl ?? fetch;
 
   const request = async (method: 'GET' | 'POST', url: string, body?: unknown) => {
+    signal?.throwIfAborted();
     if (/\/relay(\/|$)/i.test(url)) {
       throw new Error('Relayer submission endpoints (/relay) are blocked.');
     }
@@ -81,12 +83,35 @@ function createHardenedHttpClient(signal?: AbortSignal, fetchImpl?: typeof fetch
       throw new Error('Committed relayer quotes (commit=true) are blocked.');
     }
 
-    const response = await fetchWithSingleRetry(async () => {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), RPC_TIMEOUT_MS);
-      const onOuterAbort = () => controller.abort();
-      signal?.addEventListener('abort', onOuterAbort, { once: true });
-      try {
+    const attemptState: {
+      cleanup: (() => void) | null;
+      signal: AbortSignal | undefined;
+    } = { cleanup: null, signal: undefined };
+
+    try {
+      const response = await fetchWithSingleRetry(async () => {
+        signal?.throwIfAborted();
+        attemptState.cleanup?.();
+        attemptState.cleanup = null;
+
+        const controller = new AbortController();
+        const timer = setTimeout(
+          () => controller.abort(new DOMException('HTTP request timed out', 'TimeoutError')),
+          RPC_TIMEOUT_MS
+        );
+        const onOuterAbort = () =>
+          controller.abort(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        if (signal?.aborted) {
+          clearTimeout(timer);
+          signal.throwIfAborted();
+        }
+        signal?.addEventListener('abort', onOuterAbort, { once: true });
+        attemptState.signal = controller.signal;
+        attemptState.cleanup = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onOuterAbort);
+        };
+
         return await doFetch(url, {
           method,
           headers: method === 'POST' ? { 'content-type': 'application/json' } : undefined,
@@ -97,16 +122,18 @@ function createHardenedHttpClient(signal?: AbortSignal, fetchImpl?: typeof fetch
           signal: controller.signal,
           body: method === 'POST' ? JSON.stringify(body) : undefined,
         });
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onOuterAbort);
-      }
-    }, signal);
+      }, signal);
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status} from ${url}`);
+      signal?.throwIfAborted();
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} from ${url}`);
+      }
+      const parsed = await raceWithAbort(response.json(), attemptState.signal ?? signal);
+      signal?.throwIfAborted();
+      return parsed;
+    } finally {
+      attemptState.cleanup?.();
     }
-    return response.json();
   };
 
   return {
@@ -169,6 +196,7 @@ export async function fetchLivePublicSnapshot(params?: {
   const httpClient = createHardenedHttpClient(signal, fetchImpl);
 
   // 1. Verify chainId === 56 first
+  signal?.throwIfAborted();
   const chainHex = await callReadOnlyRpc<`0x${string}`>({
     rpcUrl: ENDPOINTS.rpc,
     method: 'eth_chainId',
@@ -176,6 +204,7 @@ export async function fetchLivePublicSnapshot(params?: {
     signal,
     fetchImpl,
   });
+  signal?.throwIfAborted();
   const chainId = Number(BigInt(chainHex));
   const chainGuard = assertChain56(chainId);
   if (!chainGuard.ok) {
@@ -183,6 +212,7 @@ export async function fetchLivePublicSnapshot(params?: {
   }
 
   // 2. Pin block before reads
+  signal?.throwIfAborted();
   const blockBefore = await callReadOnlyRpc<{
     number: `0x${string}`;
     hash: `0x${string}`;
@@ -194,6 +224,7 @@ export async function fetchLivePublicSnapshot(params?: {
     signal,
     fetchImpl,
   });
+  signal?.throwIfAborted();
   if (!blockBefore?.number || !blockBefore?.hash) {
     throw new Error('Failed to fetch latest BSC block header.');
   }
@@ -202,6 +233,7 @@ export async function fetchLivePublicSnapshot(params?: {
   const blockTimestamp = new Date(Number(BigInt(blockBefore.timestamp)) * 1000).toISOString();
 
   // 3. Verify non-empty bytecode on critical contracts at pinned block
+  signal?.throwIfAborted();
   const bytecodeChecks = await Promise.all(
     [
       ['PoolVault', CONTRACTS.poolVault],
@@ -378,6 +410,7 @@ export async function fetchLivePublicSnapshot(params?: {
       `${ENDPOINTS.asp}/${BNB_CHAIN_ID}/public/ppusdc-rate-history?asset=${CONTRACTS.ppUSDT.toLowerCase()}`
     ),
   ]);
+  signal?.throwIfAborted();
 
   // 6. Validate wiring & decimals
   if (
@@ -408,6 +441,7 @@ export async function fetchLivePublicSnapshot(params?: {
   }
 
   // Validate dynamic depositVerifier bytecode
+  signal?.throwIfAborted();
   const verifierCode = await callReadOnlyRpc<string>({
     rpcUrl: ENDPOINTS.rpc,
     method: 'eth_getCode',
@@ -415,6 +449,7 @@ export async function fetchLivePublicSnapshot(params?: {
     signal,
     fetchImpl,
   });
+  signal?.throwIfAborted();
   const verifierCodeGuard = assertNonEmptyBytecode('depositVerifier', verifierCode);
   if (!verifierCodeGuard.ok) {
     throw new Error(verifierCodeGuard.message);
@@ -443,9 +478,11 @@ export async function fetchLivePublicSnapshot(params?: {
     registryRoot: registryRootRaw.toString(),
   });
   if (!rootEval.synced) {
+    signal?.throwIfAborted();
     const retryRoot = await httpClient.get<{ root: string }>(
       `${ENDPOINTS.asp}/association-set/root?chainId=${BNB_CHAIN_ID}&entrypoint=${CONTRACTS.entrypoint.toLowerCase()}`
     );
+    signal?.throwIfAborted();
     aspRoot = retryRoot.root;
     rootEval = evaluateAspRootSync({
       aspRoot,
@@ -459,6 +496,7 @@ export async function fetchLivePublicSnapshot(params?: {
   const aaveSupplyRateRay = aaveGuard.ok ? BigInt(aaveReserve[2] as bigint) : null;
 
   // 7. Relayer details + BOTH 10 & 100 standard quotes via fresh RelayerInteractor (hiding user choice!)
+  signal?.throwIfAborted();
   const relayerEndpoint = {
     url: ENDPOINTS.relayer,
     name: '0xbow BNB Relayer',
@@ -469,6 +507,7 @@ export async function fetchLivePublicSnapshot(params?: {
   const rawDetails = await httpClient.get<Record<string, unknown>>(
     `${ENDPOINTS.relayer}/v1/details/evm/${BNB_CHAIN_ID}`
   );
+  signal?.throwIfAborted();
   const bootstrapInfo = relayerInfoFromDetails(relayerEndpoint as never, rawDetails as never);
   const relayerInteractor = new RelayerInteractor({
     relayers: [bootstrapInfo],
@@ -476,6 +515,7 @@ export async function fetchLivePublicSnapshot(params?: {
     addressSchema: AddressSchema,
   });
   const chainDetails = await relayerInteractor.getChainDetails(relayerEndpoint as never);
+  signal?.throwIfAborted();
   const relayerInfo = relayerInfoFromDetails(relayerEndpoint as never, chainDetails);
   const yieldDeploys = yieldDeploymentsFromDetails(chainDetails);
   const ppUsdtYield = yieldDeploys.find((y) => sameAddress(y.ppUSDC, CONTRACTS.ppUSDT));
@@ -483,6 +523,7 @@ export async function fetchLivePublicSnapshot(params?: {
     throw new Error('Relayer yield deployment does not match ppUSDT/USDT (18 decimals).');
   }
 
+  const maxRelayFeeShares = ppUsdtAssetCfg[3];
   const capabilities = assertRelayerCapabilities({
     swapsSupported: Boolean(chainDetails.swapsSupported),
     approvedZap: zapApproved,
@@ -500,6 +541,7 @@ export async function fetchLivePublicSnapshot(params?: {
   const fetchQuantitySnapshot = async (
     shareLabel: StandardShareAmount
   ): Promise<QuantityQuoteSnapshot> => {
+    signal?.throwIfAborted();
     const shares = BigInt(shareLabel) * UNIT;
     const swapReq = {
       asset: CONTRACTS.ppUSDT,
@@ -525,6 +567,7 @@ export async function fetchLivePublicSnapshot(params?: {
       routerInteractor.quote(shares),
       routerInteractor.quoteWithdraw(shares),
     ]);
+    signal?.throwIfAborted();
 
     const feeCheck = resolveSwapFeeFromQuoteOnly({
       swapQuoteFeeAmount: String(swapQuote.feeAmount ?? ''),
@@ -534,17 +577,21 @@ export async function fetchLivePublicSnapshot(params?: {
     }
 
     const relayFeeShares = feeCheck.feeShares;
-    const bufferShares = computeBufferShares(shares);
+    // Enforce on-chain maxRelayFee (0n = unlimited) and N = Q - F - H > 0 BEFORE quoteWithdraw (Finding 06 / T17)
+    const netCheck = computeNetShares(shares, relayFeeShares, maxRelayFeeShares);
+    if (!netCheck.ok) {
+      throw new Error(netCheck.message);
+    }
     const afterRelayShares = shares - relayFeeShares;
-    const netShares = shares - relayFeeShares - bufferShares;
-    if (afterRelayShares <= 0n || netShares <= 0n) {
-      throw new Error(`Fee + buffer exceeds ${shareLabel} ppUSDT.`);
+    if (afterRelayShares <= 0n) {
+      throw new Error(`Relay fee exceeds ${shareLabel} ppUSDT.`);
     }
 
     const [afterRelayUsdt, afterBufferUsdt] = await Promise.all([
       routerInteractor.quoteWithdraw(afterRelayShares),
-      routerInteractor.quoteWithdraw(netShares),
+      routerInteractor.quoteWithdraw(netCheck.netShares),
     ]);
+    signal?.throwIfAborted();
 
     return {
       shares,
@@ -553,8 +600,8 @@ export async function fetchLivePublicSnapshot(params?: {
       grossWithdrawUsdt,
       relayFeeShares,
       afterRelayUsdt,
-      bufferShares,
-      netShares,
+      bufferShares: netCheck.bufferShares,
+      netShares: netCheck.netShares,
       afterBufferUsdt,
       txCost: String(swapQuote.txCost ?? ''),
       gasPrice: String(swapQuote.gasPrice ?? ''),
@@ -562,12 +609,14 @@ export async function fetchLivePublicSnapshot(params?: {
   };
 
   // Always fetch BOTH 10 and 100 together so user selection is not leaked to relayer/RPC
+  signal?.throwIfAborted();
   const [quote10, quote100] = await Promise.all([
     fetchQuantitySnapshot(10),
     fetchQuantitySnapshot(100),
   ]);
 
   // 8. Re-check block hash parity AFTER all reads (T39)
+  signal?.throwIfAborted();
   const blockAfter = await callReadOnlyRpc<{ hash: `0x${string}` }>({
     rpcUrl: ENDPOINTS.rpc,
     method: 'eth_getBlockByNumber',
@@ -575,6 +624,7 @@ export async function fetchLivePublicSnapshot(params?: {
     signal,
     fetchImpl,
   });
+  signal?.throwIfAborted();
   const parity = assertBlockHashParity(blockBefore.hash, blockAfter?.hash ?? '');
   if (!parity.ok) {
     throw new Error(parity.message);
@@ -629,6 +679,7 @@ export async function fetchLivePublicSnapshot(params?: {
       ppUsdtPaused,
       ppUsdtEnabled: Boolean(ppUsdtAssetCfg[0]),
       usdtDirectEnabled: Boolean(usdtAssetCfg[0]),
+      maxRelayFeeShares,
       currentExchangeRate: exchangeRate,
       aaveSupplyRateRay,
       rateHistoryPageOnly: sanitizedHistory.isFirstPageOnly,

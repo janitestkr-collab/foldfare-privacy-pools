@@ -28,11 +28,13 @@ async function main() {
     quote: snapshot.quotes[10],
     observation: sep4,
     mode: 'live',
+    maxRelayFeeShares: snapshot.maxRelayFeeShares,
   });
   const cmp100 = evaluateSnapshotComparison({
     quote: snapshot.quotes[100],
     observation: sep4,
     mode: 'live',
+    maxRelayFeeShares: snapshot.maxRelayFeeShares,
   });
   assert.equal(cmp10.ok, true);
   assert.equal(cmp100.ok, true);
@@ -70,6 +72,11 @@ async function main() {
   assert.equal(proofOut.localVerified, true);
   assert.equal(proofOut.tamperedLocalVerified, false);
   assert.equal(
+    proofOut.unsignedYieldSummary,
+    null,
+    'Unsigned yield summary must stay hidden unless real wallet-free prepareYieldDeposit succeeds'
+  );
+  assert.equal(
     proofOut.commitment.toLowerCase(),
     FIXED_DEPOSIT_VECTOR.expectedCommitment.toLowerCase()
   );
@@ -81,12 +88,10 @@ async function main() {
   });
   assert.equal(onChain.validProofAccepted, true, 'Live verifier must accept valid proof');
   assert.equal(onChain.tamperedValueAccepted, false, 'Live verifier must reject value + 1');
+  assert.match(onChain.blockTag, /^0x[0-9a-fA-F]+$/, 'On-chain verifier check must use a pinned hex block tag');
 
   console.log(
-    `On-chain verifier (${onChain.verifierAddress}): original=${onChain.validProofAccepted}, value+1=${onChain.tamperedValueAccepted}`
-  );
-  console.log(
-    `Unsigned yield preview verified: ${proofOut.unsignedYieldSummary?.verifiedRoundTrip ?? false}`
+    `On-chain verifier (${onChain.verifierAddress} @ pinned block ${onChain.blockNumber.toString()} / ${onChain.blockTag}): original=${onChain.validProofAccepted}, value+1=${onChain.tamperedValueAccepted}`
   );
 
   // Clean up snarkjs BN254 thread manager so process exits cleanly without libuv error
