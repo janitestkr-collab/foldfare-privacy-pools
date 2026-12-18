@@ -638,6 +638,11 @@ export async function fetchLivePublicSnapshot(params?: {
     rawSnapshots: rateHistoryRes.snapshots ?? [],
     lastSyncedId: rateHistoryRes.lastSyncedId,
   });
+  if (sanitizedHistory.observations.length === 0) {
+    throw new Error(
+      'ASP rate-history returned no usable historical reference observations; keeping pinned replay.'
+    );
+  }
 
   const warnings: string[] = [...capabilities.warnings];
   if (!aaveGuard.ok) warnings.push(aaveGuard.message);

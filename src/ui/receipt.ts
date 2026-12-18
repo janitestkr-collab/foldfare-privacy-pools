@@ -65,13 +65,13 @@ function createReceiptSkeleton(mount: HTMLElement, onToggleFold: () => void): Re
   // Subtle diagonal crease overlay when opened
   const creaseSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   creaseSvg.setAttribute('class', 'receipt-crease-overlay');
-  creaseSvg.setAttribute('viewBox', '0 0 472 340');
+  creaseSvg.setAttribute('viewBox', '0 0 440 340');
   creaseSvg.setAttribute('preserveAspectRatio', 'none');
   creaseSvg.setAttribute('aria-hidden', 'true');
   const creaseLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
   creaseLine.setAttribute('x1', '0');
   creaseLine.setAttribute('y1', '148');
-  creaseLine.setAttribute('x2', '472');
+  creaseLine.setAttribute('x2', '440');
   creaseLine.setAttribute('y2', '212');
   creaseLine.setAttribute('stroke', 'rgba(14, 15, 12, 0.05)');
   creaseLine.setAttribute('stroke-width', '1.5');
@@ -225,18 +225,22 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
       vm.presentation.verdictHeldReason ??
       'Live safety checks disagreed; verdict and export are held.';
     refs.scenarioNote.hidden = true;
+    refs.scenarioNote.textContent = '';
     refs.rowsList.hidden = true;
     refs.caption.hidden = true;
     refs.exactHint.hidden = true;
+    refs.exactHint.textContent = '';
     refs.foldBtn.hidden = true;
   } else if (!vm.comparison.ok) {
     refs.verdictDot.hidden = true;
     refs.verdictHeading.textContent = 'Preview paused';
     refs.causeLine.textContent = vm.comparison.message;
     refs.scenarioNote.hidden = true;
+    refs.scenarioNote.textContent = '';
     refs.rowsList.hidden = true;
     refs.caption.hidden = true;
     refs.exactHint.hidden = true;
+    refs.exactHint.textContent = '';
     refs.foldBtn.hidden = true;
   } else {
     refs.verdictDot.hidden = false;
@@ -266,6 +270,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
       refs.rowsList.hidden = true;
       refs.caption.hidden = true;
       refs.exactHint.hidden = true;
+      refs.exactHint.textContent = '';
       refs.foldBtn.hidden = true;
     } else {
       const items: readonly { readonly label: string; readonly value: string }[] = [
@@ -316,11 +321,11 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
     }
   }
 
-  // Slip band synced with the exact same selectedDisclosures array (Finding 04)
+  // Slip band synced with selectedDisclosures; always clear children when closed or wiped (Finding A / T58)
   refs.perfBand.hidden = !vm.slipOpen;
   refs.slipBand.hidden = !vm.slipOpen;
+  refs.slipBand.replaceChildren();
   if (vm.slipOpen) {
-    refs.slipBand.replaceChildren();
     if (locked || !vm.reviewerFields) {
       refs.slipBand.appendChild(el('p', 'slip-caption', 'Reviewer copy held'));
       refs.slipBand.appendChild(
@@ -339,9 +344,18 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
       });
       refs.slipBand.appendChild(el('p', 'slip-caption', preview.caption));
       for (const line of preview.lines) {
-        const p = el('p', 'slip-line', line.value);
-        p.dataset.fieldKey = line.key;
-        refs.slipBand.appendChild(p);
+        if (line.atomicValue !== null) {
+          const p = el('p', 'slip-line', `${line.label}: ${line.value}`);
+          p.dataset.fieldKey = line.key;
+          refs.slipBand.appendChild(p);
+          const atomicEl = el('p', 'slip-atomic', line.atomicValue);
+          atomicEl.dataset.fieldKey = `${line.key}-atomic`;
+          refs.slipBand.appendChild(atomicEl);
+        } else {
+          const p = el('p', 'slip-line', line.value);
+          p.dataset.fieldKey = line.key;
+          refs.slipBand.appendChild(p);
+        }
       }
       refs.slipBand.appendChild(
         el(

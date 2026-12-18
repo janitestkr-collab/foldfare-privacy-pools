@@ -85,6 +85,7 @@ interface AppState {
   reviewerStatus: string | null;
   verifyInputJson: string;
   verifyExpectedRoot: string;
+  verifyInputAutoFilled: boolean;
   verifyResult: ReviewerVerificationResult | null;
 }
 
@@ -139,6 +140,7 @@ function createInitialState(): AppState {
     reviewerStatus: null,
     verifyInputJson: '',
     verifyExpectedRoot: '',
+    verifyInputAutoFilled: false,
     verifyResult: null,
   };
 }
@@ -148,6 +150,7 @@ let activeWorker: Worker | null = null;
 let freshnessInterval: ReturnType<typeof setInterval> | null = null;
 let lastRenderedFreshLive = false;
 let announceSeq = 0;
+let refreshSeq = 0;
 let pendingAnnounceRaf: number | null = null;
 
 const receiptMount = document.getElementById('receipt-mount')!;
@@ -196,10 +199,14 @@ const lifecycle = new SessionLifecycle({
   },
   onResetStateAndDom: () => {
     cancelPendingAnnouncement();
+    refreshSeq += 1;
     state = createInitialState();
     lastRenderedFreshLive = false;
     announcerEl.textContent = '';
-    // Clear any residual DOM inputs/selects before re-render
+    // Explicitly clear any hidden slip band and residual DOM inputs/selects before re-render (Finding A / T58)
+    for (const slip of document.querySelectorAll('.reviewer-slip-band')) {
+      slip.replaceChildren();
+    }
     const inputs = document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
       'input, textarea'
     );
@@ -230,12 +237,32 @@ function cancelAndClearProofAndVerifier(): void {
   state.verifierError = null;
 }
 
-// Single invalidation helper for reviewer copy & in-flight save/copy (Findings 01 & 04)
+// Single cancel/clear helper for in-flight live public refresh (Finding C)
+function cancelInFlightRefresh(clearMessages = false): void {
+  const wasBusy = state.refreshBusy;
+  refreshSeq += 1;
+  lifecycle.cancelOperation('refresh');
+  state.refreshBusy = false;
+  if (clearMessages || wasBusy) {
+    state.refreshStatus = null;
+    state.refreshError = null;
+    state.refreshWarnings = [];
+  }
+}
+
+// Single invalidation helper for reviewer copy & in-flight save/copy (Findings 01, 04 & E)
 function invalidateReviewerCopy(): void {
   lifecycle.cancelOperation('reviewer-save');
   lifecycle.cancelOperation('reviewer-copy');
   state.reviewerPayload = null;
   state.reviewerStatus = null;
+  if (state.verifyInputAutoFilled) {
+    lifecycle.cancelOperation('reviewer-verify');
+    state.verifyInputJson = '';
+    state.verifyExpectedRoot = '';
+    state.verifyInputAutoFilled = false;
+    state.verifyResult = null;
+  }
 }
 
 function getSelectedObservation() {
@@ -279,7 +306,8 @@ function isDefaultComparison(): boolean {
     state.shareAmount === 10 &&
     state.observationId === REPLAY_SNAPSHOT.observations[0]!.id &&
     !state.foldOpen &&
-    !state.slipOpen
+    !state.slipOpen &&
+    !state.refreshBusy
   );
 }
 
@@ -435,6 +463,7 @@ function renderAll(): void {
       lifecycle.touchActivity();
       state.verifyInputJson = jsonText;
       state.verifyExpectedRoot = expectedRoot;
+      state.verifyInputAutoFilled = false;
       // Finding 09: immediately clear offline verify status and cancel in-flight verification on any edit
       lifecycle.cancelOperation('reviewer-verify');
       if (state.verifyResult !== null) {
@@ -450,15 +479,28 @@ function renderAll(): void {
 
 async function handleRefreshLive(): Promise<void> {
   lifecycle.touchActivity();
+  refreshSeq += 1;
+  const capturedRefreshSeq = refreshSeq;
   const ticket = lifecycle.beginOperation('refresh');
   state.refreshBusy = true;
   state.refreshError = null;
   state.refreshStatus = 'Reading pinned BSC block, router quotes, ASP root, and relayer quotes…';
   renderAll();
 
+  const isRefreshCurrent = () =>
+    capturedRefreshSeq === refreshSeq &&
+    ticket.isCurrent() &&
+    lifecycle.getWipeGeneration() === ticket.wipeGen;
+
   try {
     const result = await fetchLivePublicSnapshot({ signal: ticket.signal });
-    if (!ticket.isCurrent() || lifecycle.getWipeGeneration() !== ticket.wipeGen) return;
+    if (!isRefreshCurrent()) return;
+
+    if (result.snapshot.observations.length === 0) {
+      throw new Error(
+        'ASP rate-history returned no usable historical reference observations; keeping pinned replay.'
+      );
+    }
 
     state.snapshot = result.snapshot;
     state.resolvedVerifierOverride = null;
@@ -481,8 +523,8 @@ async function handleRefreshLive(): Promise<void> {
       ticket.wipeGen
     );
   } catch (err) {
-    if (!ticket.isCurrent() || lifecycle.getWipeGeneration() !== ticket.wipeGen) return;
-    // Finding 05: clear Live status on 429/error by restoring pinned Dec 18 replay snapshot (block 140008501)
+    if (!isRefreshCurrent()) return;
+    // Finding 05 & F: restore pinned Dec 18 replay snapshot (block 140008501) with clean user-facing message
     state.snapshot = REPLAY_SNAPSHOT;
     state.resolvedVerifierOverride = null;
     if (!REPLAY_SNAPSHOT.observations.some((o) => o.id === state.observationId)) {
@@ -497,7 +539,7 @@ async function handleRefreshLive(): Promise<void> {
     state.refreshStatus = null;
     announce('Live refresh failed; restored pinned Dec 18 replay snapshot.', ticket.wipeGen);
   } finally {
-    if (ticket.isCurrent() && lifecycle.getWipeGeneration() === ticket.wipeGen) {
+    if (isRefreshCurrent()) {
       state.refreshBusy = false;
       lifecycle.endOperation('refresh', ticket.signal);
       renderAll();
@@ -750,6 +792,7 @@ async function handleBuildAndSaveReviewerCopy(): Promise<void> {
     state.reviewerPayload = payload;
     state.verifyInputJson = json;
     state.verifyExpectedRoot = payload.root;
+    state.verifyInputAutoFilled = true;
     state.verifyResult = null;
     state.reviewerStatus = `Saved local reviewer copy (${payload.disclosedFields.length} disclosed fields; ${payload.omittedFieldCount} omitted).`;
     renderAll();
@@ -865,6 +908,7 @@ dateSelectEl.addEventListener('change', () => {
 undoBtn.addEventListener('click', () => {
   if (!state.lastUndo) return;
   lifecycle.touchActivity();
+  cancelInFlightRefresh(false);
   cancelAndClearProofAndVerifier();
   invalidateReviewerCopy();
   const prev = state.lastUndo;
@@ -879,14 +923,12 @@ undoBtn.addEventListener('click', () => {
 
 resetBtn.addEventListener('click', () => {
   lifecycle.touchActivity();
+  cancelInFlightRefresh(true);
   cancelAndClearProofAndVerifier();
   invalidateReviewerCopy();
   pushUndoSnapshot();
   state.snapshot = REPLAY_SNAPSHOT;
   state.resolvedVerifierOverride = null;
-  state.refreshError = null;
-  state.refreshStatus = null;
-  state.refreshWarnings = [];
   state.shareAmount = 10;
   state.observationId = REPLAY_SNAPSHOT.observations[0]!.id;
   state.foldOpen = false;

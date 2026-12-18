@@ -39,17 +39,18 @@ npm run e2e:cdp
 
 ## Pinned Circuit Artifacts (`public/circuits/deposit/`)
 
-Redistributed unmodified from `0xbow-io/privacy-pools-v2-monorepo` (`packages/circuits`, upstream `GPL-3.0-or-later`) at commit `61fac03acd1fc306164ddc234f7fac4147d04493`, with buildable corresponding circuit sources and exact imported `circomlib@2.0.5` files in `third_party/0xbow-circuits/` and deployed notices in `public/circuits/deposit/` (`LICENSE`, `THIRD-PARTY-NOTICES.md`, `PIN.md`):
+Redistributed unmodified from `0xbow-io/privacy-pools-v2-monorepo` (`packages/circuits`, upstream `GPL-3.0-or-later`) at commit `61fac03acd1fc306164ddc234f7fac4147d04493`, with buildable corresponding circuit sources and exact imported `circomlib@2.0.5` files in `third_party/0xbow-circuits/`, a deterministic same-origin source archive (`corresponding-source.tar.gz`), and deployed notices (`LICENSE`, `THIRD-PARTY-NOTICES.md`, `THIRD-PARTY-LICENSES.txt`, `PIN.md`) in `public/circuits/deposit/`:
 
 | Artifact | Size (bytes) | SHA-256 |
 | --- | ---: | --- |
 | `deposit.wasm` | 2,337,270 | `833e7b3c44a900a95496009a36284e11f57ba0385fab6b63f92075750817550a` |
 | `groth16_pkey.zkey` | 1,234,244 | `e6fb5283c7b7511b0422a773d9f054925969e47e8ddf55a6b38b590c951a73a4` |
 | `groth16_vkey.json` | 3,741 | `923f71ca381d6f8ee07c18807f738c4b2617494388efc4b1f914c3253f01da86` |
+| `corresponding-source.tar.gz` | 862,594 | `83b870e7de60190ac4159e3f13336ba8c2f018dd2052b77aae4a1c6303ae12ea` |
 
 ## License
 
-This combined application is licensed under **GPL-3.0-only** (`LICENSE`), while upstream `packages/circuits` (`0xbow-io/privacy-pools-v2-monorepo`) and `circomlib@2.0.5` are credited under **GPL-3.0-or-later** (see `THIRD-PARTY-NOTICES.md` and `public/circuits/deposit/PIN.md`). Corresponding source is hosted at `https://github.com/janitestkr-collab/foldfare-privacy-pools`. No `BUSL-1.1` Solidity contract source files are included.
+This combined application is licensed under **GPL-3.0-only** (`LICENSE`), while upstream `packages/circuits` (`0xbow-io/privacy-pools-v2-monorepo`) and `circomlib@2.0.5` are credited under **GPL-3.0-or-later** (see `THIRD-PARTY-NOTICES.md`, `public/circuits/deposit/THIRD-PARTY-LICENSES.txt`, and `public/circuits/deposit/PIN.md`). Same-origin corresponding circuit source is distributed directly at `public/circuits/deposit/corresponding-source.tar.gz`; the companion release repository (published post-audit) is `https://github.com/janitestkr-collab/foldfare-privacy-pools`. No `BUSL-1.1` Solidity contract source files are included.
 
 ## Scope
 

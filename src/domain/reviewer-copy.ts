@@ -1,3 +1,5 @@
+import { formatTrimmedExactUnits } from './decimal.ts';
+
 export const REVIEWER_COPY_VERSION = 'foldfare.reviewer-copy.v1' as const;
 
 export const REVIEWER_FIELD_ORDER = [
@@ -87,6 +89,8 @@ export interface ReviewerSlipPreviewLine {
   readonly key: DisclosableFieldKey;
   readonly label: string;
   readonly value: string;
+  readonly atomicValue: string | null;
+  readonly presaveValue: string;
 }
 
 export interface ReviewerSlipPreview {
@@ -121,19 +125,73 @@ export function buildReviewerSlipPreview(params: {
   const lines: ReviewerSlipPreviewLine[] = selectedFields.map((key) => {
     switch (key) {
       case 'route':
-        return { key, label: 'Route', value: 'BNB Chain · ppUSDT to BNB' };
+        return {
+          key,
+          label: 'Route',
+          value: 'BNB Chain · ppUSDT to BNB',
+          atomicValue: null,
+          presaveValue: params.fields.route,
+        };
       case 'block':
-        return { key, label: 'Block', value: `Block ${params.blockNumber.toString()}` };
+        return {
+          key,
+          label: 'Block',
+          value: `Block ${params.blockNumber.toString()}`,
+          atomicValue: null,
+          presaveValue: `Block ${params.fields.block}`,
+        };
       case 'reference':
-        return { key, label: 'Reference', value: params.fields.reference };
-      case 'quantity':
-        return { key, label: 'Quantity (atomic)', value: `${params.fields.quantity} ppUSDT` };
-      case 'fee':
-        return { key, label: 'Relay fee (atomic)', value: `${params.fields.fee} ppUSDT` };
-      case 'buffer':
-        return { key, label: '30 bp buffer (atomic)', value: `${params.fields.buffer} ppUSDT` };
-      case 'delta':
-        return { key, label: 'Delta (atomic)', value: `${params.fields.delta} USDT` };
+        return {
+          key,
+          label: 'Reference',
+          value: params.fields.reference,
+          atomicValue: null,
+          presaveValue: params.fields.reference,
+        };
+      case 'quantity': {
+        const display = `${formatTrimmedExactUnits(BigInt(params.fields.quantity), 18)} ppUSDT`;
+        const atomic = `${params.fields.quantity} ppUSDT-atomic`;
+        return {
+          key,
+          label: 'Quantity',
+          value: display,
+          atomicValue: atomic,
+          presaveValue: `${display} (${atomic})`,
+        };
+      }
+      case 'fee': {
+        const display = `${formatTrimmedExactUnits(BigInt(params.fields.fee), 18)} ppUSDT`;
+        const atomic = `${params.fields.fee} ppUSDT-atomic`;
+        return {
+          key,
+          label: 'Relay fee',
+          value: display,
+          atomicValue: atomic,
+          presaveValue: `${display} (${atomic})`,
+        };
+      }
+      case 'buffer': {
+        const display = `${formatTrimmedExactUnits(BigInt(params.fields.buffer), 18)} ppUSDT`;
+        const atomic = `${params.fields.buffer} ppUSDT-atomic`;
+        return {
+          key,
+          label: '30 bp buffer',
+          value: display,
+          atomicValue: atomic,
+          presaveValue: `${display} (${atomic})`,
+        };
+      }
+      case 'delta': {
+        const display = `${formatTrimmedExactUnits(BigInt(params.fields.delta), 18)} USDT`;
+        const atomic = `${params.fields.delta} USDT-atomic`;
+        return {
+          key,
+          label: 'Delta',
+          value: display,
+          atomicValue: atomic,
+          presaveValue: `${display} (${atomic})`,
+        };
+      }
     }
   });
 

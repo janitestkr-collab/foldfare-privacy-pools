@@ -479,7 +479,7 @@ export function renderDrawers(
     }
     body.appendChild(grid);
 
-    // Pre-save preview of exact values to be disclosed (Finding 04)
+    // Pre-save preview of exact values to be disclosed (Findings 04 & B)
     if (state.reviewerFields && normalizedSelected.length > 0 && state.presentation.canSaveReviewerCopy) {
       const preview = buildReviewerSlipPreview({
         selected: normalizedSelected,
@@ -489,7 +489,7 @@ export function renderDrawers(
       const previewDl = el('dl', 'kv-list');
       previewDl.id = 'reviewer-presave-preview';
       for (const line of preview.lines) {
-        appendKv(previewDl, `Will disclose (${line.label})`, line.value, line.key !== 'route');
+        appendKv(previewDl, `Will disclose (${line.label})`, line.presaveValue, line.key !== 'route');
       }
       body.appendChild(previewDl);
     }

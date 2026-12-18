@@ -22,6 +22,7 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
+  '.gz': 'application/gzip',
 };
 
 const CSP_HEADER =
@@ -295,16 +296,32 @@ async function main() {
     })()`);
     await new Promise((r) => setTimeout(r, 150));
 
-    // 1c. Finding 07: Verify footer legal & corresponding-source links are present and reachable
-    const footerLinks = await cdp.eval(`(() => {
-      const links = [...document.querySelectorAll('.footer-links a')].map(a => a.getAttribute('href'));
-      return links;
+    // 1c. Findings 07 & D: Verify footer legal & same-origin corresponding-source links are present and reachable
+    const footerInfo = await cdp.eval(`(() => {
+      const links = [...document.querySelectorAll('.footer-links a')];
+      return {
+        hrefs: links.map(a => a.getAttribute('href')),
+        texts: links.map(a => a.textContent?.trim() || ''),
+      };
     })()`);
-    assert.equal(footerLinks.includes('./circuits/deposit/LICENSE'), true);
-    assert.equal(footerLinks.includes('./circuits/deposit/THIRD-PARTY-NOTICES.md'), true);
-    assert.equal(footerLinks.includes('./circuits/deposit/PIN.md'), true);
-    assert.equal(footerLinks.includes('https://github.com/janitestkr-collab/foldfare-privacy-pools'), true);
-    for (const rel of ['circuits/deposit/LICENSE', 'circuits/deposit/THIRD-PARTY-NOTICES.md', 'circuits/deposit/PIN.md']) {
+    assert.equal(footerInfo.hrefs.includes('./circuits/deposit/LICENSE'), true);
+    assert.equal(footerInfo.hrefs.includes('./circuits/deposit/THIRD-PARTY-NOTICES.md'), true);
+    assert.equal(footerInfo.hrefs.includes('./circuits/deposit/THIRD-PARTY-LICENSES.txt'), true);
+    assert.equal(footerInfo.hrefs.includes('./circuits/deposit/PIN.md'), true);
+    assert.equal(footerInfo.hrefs.includes('./circuits/deposit/corresponding-source.tar.gz'), true);
+    assert.equal(footerInfo.hrefs.includes('https://github.com/janitestkr-collab/foldfare-privacy-pools'), true);
+    assert.equal(
+      footerInfo.texts.some((t) => /Companion Release Repo \(GitHub, post-audit\)/i.test(t)),
+      true,
+      'GitHub link must be labeled as companion release repo (post-audit)'
+    );
+    for (const rel of [
+      'circuits/deposit/LICENSE',
+      'circuits/deposit/THIRD-PARTY-NOTICES.md',
+      'circuits/deposit/THIRD-PARTY-LICENSES.txt',
+      'circuits/deposit/PIN.md',
+      'circuits/deposit/corresponding-source.tar.gz',
+    ]) {
       const res = await fetch(`${baseUrl}${rel}`);
       assert.equal(res.status, 200, `${rel} must be served with HTTP 200`);
     }
@@ -331,15 +348,18 @@ async function main() {
     await new Promise((r) => setTimeout(r, 350));
     const after100 = await cdp.eval(`(() => {
       const el = document.getElementById('receipt-verdict-heading');
+      const sheet = document.querySelector('.receipt-sheet');
       const range = document.createRange();
       range.selectNodeContents(el);
       return {
         text: el?.textContent?.trim(),
         lineCount: range.getClientRects().length,
+        receiptWidth: sheet ? Math.round(sheet.getBoundingClientRect().width) : 0,
       };
     })()`);
     assert.equal(after100.text, 'Covered by 0.2610 USDT');
     assert.equal(after100.lineCount, 1, 'Desktop "Covered by 0.2610 USDT" must fit on 1 line');
+    assert.ok(after100.receiptWidth > 0 && after100.receiptWidth <= 440, `Desktop receipt width must be <= 440px (got ${after100.receiptWidth})`);
     await capturePng(cdp, 'desktop-1440-100-covered.png', false);
 
     // 4. Mobile 390x844 with perforated Reviewer Slip open (Finding 10: Example · No funds move visible)
@@ -361,7 +381,7 @@ async function main() {
     assert.match(mobile390.slipText, /Amount excluded from this copy/);
     await capturePng(cdp, 'mobile-390-slip.png', false);
 
-    // 4b. Finding 04: Checking quantity updates Reviewer slip preview & removes "Amount excluded from this copy"
+    // 4b. Findings 04 & B: Checking quantity formats 100 ppUSDT + separate 100000000000000000000 ppUSDT-atomic, and pre-save includes block hash
     await cdp.eval(`(() => {
       document.getElementById('drawer-reviewer').open = true;
       const qty = document.getElementById('chk-disclose-quantity');
@@ -369,9 +389,32 @@ async function main() {
       qty.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
     await new Promise((r) => setTimeout(r, 150));
-    const slipWithQty = await cdp.eval(`document.querySelector('.reviewer-slip-band')?.textContent?.trim() || ''`);
-    assert.equal(slipWithQty.includes('Amount excluded from this copy'), false, 'Slip must not say Amount excluded when quantity is checked (Finding 04)');
-    assert.match(slipWithQty, /100000000000000000000 ppUSDT/);
+    const slipWithQtyInfo = await cdp.eval(`(() => ({
+      slipText: document.querySelector('.reviewer-slip-band')?.textContent?.trim() || '',
+      presaveText: document.getElementById('reviewer-presave-preview')?.textContent?.trim() || '',
+    }))()`);
+    assert.equal(
+      slipWithQtyInfo.slipText.includes('Amount excluded from this copy'),
+      false,
+      'Slip must not say Amount excluded when quantity is checked (Finding 04)'
+    );
+    assert.match(slipWithQtyInfo.slipText, /100 ppUSDT/, 'Slip must show human 18-decimal 100 ppUSDT (Finding B)');
+    assert.match(
+      slipWithQtyInfo.slipText,
+      /100000000000000000000 ppUSDT-atomic/,
+      'Slip must label exact atomic value with ppUSDT-atomic (Finding B)'
+    );
+    assert.equal(
+      /100000000000000000000 ppUSDT(?!-atomic)/.test(slipWithQtyInfo.slipText),
+      false,
+      'Slip must never display atomic value labeled as plain ppUSDT (Finding B)'
+    );
+    assert.match(
+      slipWithQtyInfo.presaveText,
+      /Block 140008501 · 0x[0-9a-fA-F]{64}/,
+      'Pre-save preview must show block number and actual JSON block hash (Finding B)'
+    );
+    assert.match(slipWithQtyInfo.presaveText, /100 ppUSDT \(100000000000000000000 ppUSDT-atomic\)/);
     // Uncheck quantity back to default
     await cdp.eval(`(() => {
       const qty = document.getElementById('chk-disclose-quantity');
@@ -587,8 +630,156 @@ async function main() {
     assert.equal(p0Check.hasSavedSummary, false, 'Saved reviewer summary must not revive after Clear (Finding 01)');
     assert.equal(p0Check.announcer.includes('saved'), false, 'Stale saved ARIA must not appear after Clear (Finding 01)');
 
-    // 9. Mid-proof Clear + BFCache pageshow(persisted=true) wipe check (T58)
+    // 8c. Finding E: Auto-filled verifier JSON/root/Verified clears on disclosure toggle, while manual paste stays intact
+    const findingECheck = await cdp.eval(`(async () => {
+      document.getElementById('btn-clear-header').click();
+      await new Promise((r) => setTimeout(r, 100));
+      document.getElementById('drawer-reviewer').open = true;
+      const qty = document.getElementById('chk-disclose-quantity');
+      qty.checked = true;
+      qty.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 60));
+
+      document.getElementById('btn-save-reviewer-copy').click();
+      for (let i = 0; i < 40; i++) {
+        if (document.getElementById('textarea-reviewer-json')?.value?.includes('foldfare.reviewer-copy.v1')) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const savedJson = document.getElementById('textarea-reviewer-json').value;
+      const savedRoot = document.getElementById('input-expected-root').value;
+
+      document.getElementById('btn-verify-reviewer-json').click();
+      for (let i = 0; i < 40; i++) {
+        if (document.getElementById('reviewer-verify-result')) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const verifiedBefore = document.getElementById('reviewer-verify-result')?.textContent || '';
+
+      // Uncheck quantity -> auto-filled JSON, root, and Verified banner must clear
+      const qty2 = document.getElementById('chk-disclose-quantity');
+      qty2.checked = false;
+      qty2.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 80));
+
+      const afterUncheck = {
+        jsonVal: document.getElementById('textarea-reviewer-json')?.value || '',
+        rootVal: document.getElementById('input-expected-root')?.value || '',
+        hasVerifyBox: Boolean(document.getElementById('reviewer-verify-result')),
+      };
+
+      // Manually paste the JSON + root -> verify -> toggle checkbox -> manual input must stay
+      const area = document.getElementById('textarea-reviewer-json');
+      const rootInp = document.getElementById('input-expected-root');
+      rootInp.value = savedRoot;
+      rootInp.dispatchEvent(new Event('input', { bubbles: true }));
+      area.value = savedJson;
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-verify-reviewer-json').click();
+      for (let i = 0; i < 40; i++) {
+        if (document.getElementById('reviewer-verify-result')) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const qty3 = document.getElementById('chk-disclose-quantity');
+      qty3.checked = true;
+      qty3.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 80));
+
+      const afterManualToggle = {
+        jsonPreserved: document.getElementById('textarea-reviewer-json')?.value === savedJson,
+        rootPreserved: document.getElementById('input-expected-root')?.value === savedRoot,
+        verifyPreserved: Boolean(document.getElementById('reviewer-verify-result')),
+      };
+
+      return { verifiedBefore, afterUncheck, afterManualToggle };
+    })()`);
+    assert.match(findingECheck.verifiedBefore, /Verified offline \(route, block, quantity\)/);
+    assert.equal(findingECheck.afterUncheck.jsonVal, '', 'Auto-filled verify JSON must clear on disclosure change (Finding E)');
+    assert.equal(findingECheck.afterUncheck.rootVal, '', 'Auto-filled expected root must clear on disclosure change (Finding E)');
+    assert.equal(findingECheck.afterUncheck.hasVerifyBox, false, 'Auto-filled Verified banner must clear on disclosure change (Finding E)');
+    assert.equal(findingECheck.afterManualToggle.jsonPreserved, true, 'Manually pasted JSON must persist across disclosure toggles (Finding E)');
+    assert.equal(findingECheck.afterManualToggle.rootPreserved, true, 'Manually pasted root must persist across disclosure toggles (Finding E)');
+    assert.equal(findingECheck.afterManualToggle.verifyPreserved, true, 'Manual verification banner must persist across disclosure toggles (Finding E)');
+
+    // 8d. Finding C: Delayed live refresh + Compare 100 + Reset must abort refresh, lower refreshBusy, and keep replay
+    const findingCCheck = await cdp.eval(`(async () => {
+      document.getElementById('btn-clear-header').click();
+      await new Promise((r) => setTimeout(r, 100));
+
+      const origFetch = window.fetch.bind(window);
+      let releaseFirst = null;
+      let firstAborted = false;
+      let fetchCalls = 0;
+      window.fetch = (input, init) => {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          return new Promise((resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              firstAborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            }, { once: true });
+            releaseFirst = () => resolve(new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x38' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            }));
+          });
+        }
+        return origFetch(input, init);
+      };
+
+      try {
+        document.getElementById('drawer-refresh').open = true;
+        document.getElementById('btn-fetch-live').click();
+        await new Promise((r) => setTimeout(r, 50));
+        const busyDuringRefresh = document.getElementById('btn-fetch-live').disabled;
+
+        document.getElementById('btn-primary-compare').click(); // -> 100
+        await new Promise((r) => setTimeout(r, 40));
+        document.getElementById('btn-reset').click(); // -> Reset cancels refresh
+        await new Promise((r) => setTimeout(r, 40));
+        const busyAfterReset = document.getElementById('btn-fetch-live').disabled;
+
+        if (releaseFirst) releaseFirst();
+        await new Promise((r) => setTimeout(r, 200));
+
+        return {
+          busyDuringRefresh,
+          busyAfterReset,
+          firstAborted,
+          fetchCalls,
+          verdict: document.getElementById('receipt-verdict-heading')?.textContent?.trim(),
+          header: document.getElementById('header-context')?.textContent?.trim(),
+          refreshStatusBlocks: document.querySelectorAll('#drawer-refresh .status-block').length,
+        };
+      } finally {
+        window.fetch = origFetch;
+      }
+    })()`);
+    assert.equal(findingCCheck.busyDuringRefresh, true);
+    assert.equal(findingCCheck.busyAfterReset, false, 'Reset must clear refreshBusy immediately (Finding C)');
+    assert.equal(findingCCheck.firstAborted, true, 'Reset must abort in-flight refresh fetch (Finding C)');
+    assert.equal(findingCCheck.fetchCalls, 1, 'Zero follow-up RPC calls allowed after Reset aborts refresh (Finding C)');
+    assert.equal(findingCCheck.verdict, 'Short 0.0254 USDT', 'Late refresh must not overwrite Reset replay verdict (Finding C)');
+    assert.match(findingCCheck.header, /Dec 18 replay/, 'Late refresh must keep Dec 18 replay header (Finding C)');
+    assert.equal(findingCCheck.refreshStatusBlocks, 0, 'Reset must keep refresh status empty (Finding C)');
+
+    // 9. Finding A + T58: 100 -> Oct 16 (id 3995) -> Reviewer slip -> all 7 fields -> mid-proof Clear + BFCache pageshow(persisted=true)
     await cdp.eval(`(() => {
+      document.getElementById('btn-primary-compare').click(); // -> 100
+      const dateSel = document.getElementById('select-reference-date');
+      const octOpt = [...dateSel.options].find((o) => o.textContent.includes('Oct 16'));
+      if (octOpt) {
+        dateSel.value = octOpt.value;
+        dateSel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      document.getElementById('btn-toggle-slip').click(); // open slip
+      document.getElementById('drawer-reviewer').open = true;
+      for (const k of ['route', 'block', 'reference', 'quantity', 'fee', 'buffer', 'delta']) {
+        const chk = document.getElementById('chk-disclose-' + k);
+        if (chk && !chk.checked) {
+          chk.checked = true;
+          chk.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
       document.getElementById('drawer-proof').open = true;
       document.getElementById('btn-generate-proof').click();
     })()`);
@@ -596,12 +787,53 @@ async function main() {
     await cdp.eval(`document.getElementById('btn-clear-header').click()`);
     await new Promise((r) => setTimeout(r, 250));
 
-    // Also dispatch synthetic BFCache pageshow(persisted=true)
+    const postClearSlip = await cdp.eval(`(() => {
+      const slip = document.querySelector('.reviewer-slip-band');
+      const hiddenPanelsText = [...document.querySelectorAll('[hidden]')].map((n) => n.textContent || '').join(' ');
+      return {
+        slipHidden: slip?.hidden === true,
+        slipChildCount: slip ? slip.childElementCount : -1,
+        slipTextLen: (slip?.textContent || '').length,
+        has3995InSlipOrHidden: (slip?.textContent || '').includes('3995') || hiddenPanelsText.includes('3995'),
+        has100AtomicInDom: document.body.textContent.includes('100000000000000000000'),
+      };
+    })()`);
+    assert.equal(postClearSlip.slipHidden, true);
+    assert.equal(postClearSlip.slipChildCount, 0, '.reviewer-slip-band must have childElementCount === 0 after Clear (Finding A)');
+    assert.equal(postClearSlip.slipTextLen, 0, '.reviewer-slip-band must have 0 chars after Clear (Finding A)');
+    assert.equal(postClearSlip.has3995InSlipOrHidden, false, 'Zero residual id 3995 in hidden panels after Clear (Finding A)');
+    assert.equal(postClearSlip.has100AtomicInDom, false, 'Zero residual 100 ppUSDT atomic value in DOM after Clear (Finding A)');
+
+    // Re-open slip with 7 fields, close via toggle -> childElementCount === 0, then reopen and dispatch BFCache pagehide/pageshow(persisted=true)
+    await cdp.eval(`(() => {
+      document.getElementById('btn-primary-compare').click();
+      document.getElementById('btn-toggle-slip').click();
+      document.getElementById('drawer-reviewer').open = true;
+      const qty = document.getElementById('chk-disclose-quantity');
+      qty.checked = true;
+      qty.dispatchEvent(new Event('change', { bubbles: true }));
+      document.getElementById('btn-toggle-slip').click(); // close slip
+    })()`);
+    await new Promise((r) => setTimeout(r, 80));
+    const afterCloseSlip = await cdp.eval(`(() => ({
+      childCount: document.querySelector('.reviewer-slip-band')?.childElementCount ?? -1,
+      textLen: (document.querySelector('.reviewer-slip-band')?.textContent || '').length,
+    }))()`);
+    assert.equal(afterCloseSlip.childCount, 0, 'Closing Reviewer slip must empty .reviewer-slip-band children (Finding A)');
+    assert.equal(afterCloseSlip.textLen, 0, 'Closing Reviewer slip must leave 0 residual text (Finding A)');
+
+    await cdp.eval(`(() => {
+      document.getElementById('btn-toggle-slip').click(); // reopen slip with quantity
+    })()`);
+    await new Promise((r) => setTimeout(r, 80));
+    await cdp.eval(`window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }))`);
     await cdp.eval(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
     await new Promise((r) => setTimeout(r, 200));
 
     const wipedState = await cdp.eval(`(() => ({
       verdict: document.getElementById('receipt-verdict-heading')?.textContent?.trim(),
+      slipChildCount: document.querySelector('.reviewer-slip-band')?.childElementCount ?? -1,
+      slipTextLen: (document.querySelector('.reviewer-slip-band')?.textContent || '').length,
       proofEl: Boolean(document.getElementById('proof-results-list')),
       verifierEl: Boolean(document.getElementById('verifier-result-box')),
       stealthEl: Boolean(document.getElementById('stealth-results-list')),
@@ -612,6 +844,8 @@ async function main() {
       announcer: document.getElementById('sr-announcer')?.textContent || '',
     }))()`);
     assert.equal(wipedState.verdict, 'Short 0.0254 USDT', 'Clear must restore replay default');
+    assert.equal(wipedState.slipChildCount, 0, 'BFCache pageshow(persisted) must leave .reviewer-slip-band.childElementCount === 0 (Finding A)');
+    assert.equal(wipedState.slipTextLen, 0, 'BFCache pageshow(persisted) must leave 0 slip text (Finding A)');
     assert.equal(wipedState.proofEl, false, 'Proof DOM must be wiped');
     assert.equal(wipedState.verifierEl, false, 'Verifier DOM must be wiped');
     assert.equal(wipedState.stealthEl, false, 'Stealth DOM must be wiped');

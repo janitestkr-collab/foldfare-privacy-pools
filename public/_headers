@@ -55,3 +55,15 @@
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   Cache-Control: no-store
+
+/circuits/deposit/corresponding-source.tar.gz
+  Content-Type: application/gzip
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Cache-Control: no-store
+
+/circuits/deposit/THIRD-PARTY-LICENSES.txt
+  Content-Type: text/plain; charset=utf-8
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Cache-Control: no-store

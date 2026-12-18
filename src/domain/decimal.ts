@@ -51,6 +51,13 @@ export function formatExactUnits(value: bigint, decimals = 18): string {
   return `${negative ? '-' : ''}${whole.toString()}.${frac}`;
 }
 
+export function formatTrimmedExactUnits(value: bigint, decimals = 18): string {
+  const exact = formatExactUnits(value, decimals);
+  const [whole, frac] = exact.split('.');
+  const trimmedFrac = (frac ?? '').replace(/0+$/, '');
+  return trimmedFrac.length > 0 ? `${whole}.${trimmedFrac}` : (whole ?? '0');
+}
+
 export function formatDisplayUnits(
   value: bigint,
   decimals = 18,

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { decodeFunctionData, encodeAbiParameters, encodeFunctionResult, parseAbi } from 'viem';
 import {
   computeBufferShares,
@@ -22,6 +24,7 @@ import {
   DecimalInputError,
   formatAaveRayApr,
   formatDeltaForVerdict,
+  formatTrimmedExactUnits,
   parseTokenUnits,
   validateAssetDecimals,
   validateDepositProofRange,
@@ -918,7 +921,15 @@ test('R04 (Finding 04): slip preview, inference warnings, and disclosed fields s
   assert.notEqual(withQtySlip.caption, 'Route and block only');
   assert.equal(withQtySlip.includesNumeric, true);
   assert.equal(withQtySlip.excludedNote.includes('Amount excluded'), false);
-  assert.equal(withQtySlip.lines.some((l) => l.key === 'quantity' && l.value.includes('10000000000000000000')), true);
+  assert.equal(
+    withQtySlip.lines.some(
+      (l) =>
+        l.key === 'quantity' &&
+        l.value === '10 ppUSDT' &&
+        l.atomicValue === '10000000000000000000 ppUSDT-atomic'
+    ),
+    true
+  );
 
   // Reference-only addition must NOT keep default "Route and block only" warning, but still excludes numeric amount
   const refRisks = describeInferenceRisks(['route', 'block', 'reference']).join(' ');
@@ -1425,6 +1436,428 @@ test('R12 (Finding 12): checkDepositProofOnChain pins one hex block tag for depo
   if (curve?.terminate) {
     await curve.terminate();
   }
+});
+
+// === Blind G3 R2 Regression Tests (Findings A–G) ===
+
+test('R2-A (Finding A): hidden reviewer slip clears children unconditionally on close and wipe', () => {
+  const receiptSrc = readFileSync(join(repoRoot, 'src/ui/receipt.ts'), 'utf8');
+  const clearIdx = receiptSrc.indexOf('refs.slipBand.replaceChildren();');
+  const openIfIdx = receiptSrc.indexOf('if (vm.slipOpen)', clearIdx - 120);
+  assert.ok(clearIdx > 0, 'receipt.ts must call refs.slipBand.replaceChildren()');
+  assert.ok(
+    openIfIdx > clearIdx,
+    'refs.slipBand.replaceChildren() must run unconditionally BEFORE if (vm.slipOpen)'
+  );
+
+  const mainSrc = readFileSync(join(repoRoot, 'src/main.ts'), 'utf8');
+  assert.match(mainSrc, /querySelectorAll\('\.reviewer-slip-band'\)[\s\S]*replaceChildren\(\)/);
+});
+
+test('R2-B (Finding B): slip formats 18-decimal human units separately from atomic JSON units and includes block hash in pre-save preview', () => {
+  assert.equal(formatTrimmedExactUnits(100n * UNIT, 18), '100');
+  assert.equal(formatTrimmedExactUnits(300_000_000_000_000_000n, 18), '0.3');
+  assert.equal(formatTrimmedExactUnits(-25_425_499_407_783_572n, 18), '-0.025425499407783572');
+  assert.equal(formatTrimmedExactUnits(0n, 18), '0');
+
+  const fields = {
+    route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
+    block: `140008501 · ${REPLAY_SNAPSHOT.blockHash}`,
+    reference: 'id=2 · 2026-09-04T19:24:03.000Z · rate=1000011092667063436',
+    quantity: '100000000000000000000',
+    fee: '56901985092668563',
+    buffer: '300000000000000000',
+    delta: '260954434873145637',
+  };
+
+  const preview = buildReviewerSlipPreview({
+    selected: ['route', 'block', 'reference', 'quantity', 'fee', 'buffer', 'delta'],
+    fields,
+    blockNumber: 140_008_501n,
+  });
+
+  const byKey = new Map(preview.lines.map((l) => [l.key, l]));
+  assert.equal(byKey.get('quantity')?.value, '100 ppUSDT');
+  assert.equal(byKey.get('quantity')?.atomicValue, '100000000000000000000 ppUSDT-atomic');
+  assert.equal(
+    byKey.get('quantity')?.presaveValue,
+    '100 ppUSDT (100000000000000000000 ppUSDT-atomic)'
+  );
+  assert.equal(byKey.get('fee')?.value, '0.056901985092668563 ppUSDT');
+  assert.equal(byKey.get('fee')?.atomicValue, '56901985092668563 ppUSDT-atomic');
+  assert.equal(byKey.get('buffer')?.value, '0.3 ppUSDT');
+  assert.equal(byKey.get('buffer')?.atomicValue, '300000000000000000 ppUSDT-atomic');
+  assert.equal(byKey.get('delta')?.value, '0.260954434873145637 USDT');
+  assert.equal(byKey.get('delta')?.atomicValue, '260954434873145637 USDT-atomic');
+  assert.equal(byKey.get('block')?.value, 'Block 140008501');
+  assert.equal(
+    byKey.get('block')?.presaveValue,
+    `Block 140008501 · ${REPLAY_SNAPSHOT.blockHash}`
+  );
+});
+
+test('R2-C (Finding C): cancelling refresh channel aborts delayed eth_chainId and leaves zero follow-up requests', async () => {
+  const lc = new SessionLifecycle({
+    onTerminateWorker: () => {},
+    onResetStateAndDom: () => {},
+  });
+  const ticket = lc.beginOperation('refresh');
+  const seenMethods: string[] = [];
+  let releaseChainId!: (val: Response) => void;
+
+  const mockFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { method?: string };
+    seenMethods.push(parsed.method ?? 'unknown');
+    return await new Promise<Response>((res, rej) => {
+      init?.signal?.addEventListener(
+        'abort',
+        () => rej(new DOMException('Aborted', 'AbortError')),
+        { once: true }
+      );
+      releaseChainId = res;
+    });
+  }) as typeof fetch;
+
+  const pending = fetchLivePublicSnapshot({ signal: ticket.signal, fetchImpl: mockFetch });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(seenMethods, ['eth_chainId']);
+
+  // Simulate Reset cancelling in-flight refresh
+  lc.cancelOperation('refresh');
+  assert.equal(ticket.signal.aborted, true);
+  assert.equal(ticket.isCurrent(), false);
+  releaseChainId(
+    new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x38' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  );
+
+  await assert.rejects(
+    () => pending,
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+  );
+  assert.deepEqual(seenMethods, ['eth_chainId']);
+  lc.stopIdleTimer();
+
+  // Verify main.ts wires cancelInFlightRefresh on both Reset and Undo
+  const mainSrc = readFileSync(join(repoRoot, 'src/main.ts'), 'utf8');
+  assert.match(mainSrc, /resetBtn\.addEventListener\('click'[\s\S]*cancelInFlightRefresh\(true\)/);
+  assert.match(mainSrc, /undoBtn\.addEventListener\('click'[\s\S]*cancelInFlightRefresh\(false\)/);
+});
+
+test('R2-D (Finding D): deterministic same-origin corresponding-source.tar.gz, THIRD-PARTY-LICENSES.txt, footer links, and _headers', async () => {
+  const tarPath = join(repoRoot, 'public/circuits/deposit/corresponding-source.tar.gz');
+  const licPath = join(repoRoot, 'public/circuits/deposit/THIRD-PARTY-LICENSES.txt');
+  assert.equal(existsSync(tarPath), true);
+  assert.equal(existsSync(licPath), true);
+
+  const tarBytes = readFileSync(tarPath);
+  const actualSha = createHash('sha256').update(tarBytes).digest('hex');
+  const expectedSha = '83b870e7de60190ac4159e3f13336ba8c2f018dd2052b77aae4a1c6303ae12ea';
+  assert.equal(actualSha, expectedSha);
+
+  // Verify gzip header has deterministic mtime=0 and Unix OS=3, and tar contains all 11 circuit source files
+  assert.deepEqual([...tarBytes.subarray(4, 8)], [0, 0, 0, 0]);
+  assert.equal(tarBytes[9], 3);
+  const tarRaw = gunzipSync(tarBytes);
+  const entries: string[] = [];
+  let offset = 0;
+  while (offset + 512 <= tarRaw.length) {
+    const hdr = tarRaw.subarray(offset, offset + 512);
+    if (hdr.every((b) => b === 0)) break;
+    const name = hdr.subarray(0, 100).toString('utf8').replace(/\0.*$/, '');
+    const uid = hdr.subarray(108, 116).toString('ascii').replace(/\0.*$/, '');
+    const gid = hdr.subarray(116, 124).toString('ascii').replace(/\0.*$/, '');
+    const mtime = hdr.subarray(136, 148).toString('ascii').replace(/\0.*$/, '');
+    const size = parseInt(hdr.subarray(124, 136).toString('ascii').replace(/\0.*$/, ''), 8);
+    assert.equal(uid, '0000000');
+    assert.equal(gid, '0000000');
+    assert.equal(mtime, '00000000000');
+    entries.push(name);
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  assert.equal(entries.length, 11);
+  assert.equal(entries.includes('0xbow-circuits/deposit.circom'), true);
+  assert.equal(entries.includes('0xbow-circuits/templates/Deposit.circom'), true);
+  assert.equal(entries.includes('0xbow-circuits/package.json'), true);
+  assert.equal(entries.includes('0xbow-circuits/circomlib/LICENSE'), true);
+
+  // PIN.md & THIRD-PARTY-NOTICES.md record the exact SHA-256 and link THIRD-PARTY-LICENSES.txt
+  for (const rel of [
+    'third_party/0xbow-circuits/PIN.md',
+    'public/circuits/deposit/PIN.md',
+    'THIRD-PARTY-NOTICES.md',
+    'public/circuits/deposit/THIRD-PARTY-NOTICES.md',
+  ]) {
+    const text = readFileSync(join(repoRoot, rel), 'utf8');
+    assert.equal(text.includes(expectedSha), true, `${rel} must record corresponding-source.tar.gz SHA-256`);
+    assert.equal(text.includes('THIRD-PARTY-LICENSES.txt'), true, `${rel} must reference THIRD-PARTY-LICENSES.txt`);
+    assert.match(text, /Companion Release Repository \(published post-audit\)/i);
+  }
+
+  // THIRD-PARTY-LICENSES.txt contains required exact installed versions, copyrights, and verbatim texts
+  const licTxt = readFileSync(licPath, 'utf8');
+  for (const token of [
+    'viem@2.45.3',
+    'Copyright (c) 2023-present weth, LLC',
+    'ox@0.12.1',
+    'Copyright (c) 2023-present wevm',
+    'ffjavascript@0.2.63',
+    'ffjavascript@0.3.1',
+    '@0xbow/privacy-pools-v2-sdk@1.1.0',
+    'snarkjs@0.7.5',
+    'circomlibjs@0.1.7',
+    'buffer@6.0.3',
+    'process@0.11.10',
+    'events@3.3.0',
+    'assert@2.1.0',
+    '@noble/curves@2.0.1',
+    '@scure/bip32@1.7.0',
+    '@zk-kit/lean-imt@2.2.4',
+    '@ethereumjs/rlp@10.1.3',
+    'abitype@1.2.3',
+    'zod@4.6.7',
+    'Permission is hereby granted, free of charge',
+    'GNU GENERAL PUBLIC LICENSE',
+  ]) {
+    assert.equal(licTxt.includes(token), true, `THIRD-PARTY-LICENSES.txt must include ${token}`);
+  }
+
+  // index.html & _headers
+  const html = readFileSync(join(repoRoot, 'index.html'), 'utf8');
+  assert.match(html, /\.\/circuits\/deposit\/corresponding-source\.tar\.gz/);
+  assert.match(html, /\.\/circuits\/deposit\/THIRD-PARTY-LICENSES\.txt/);
+  assert.match(html, /Companion Release Repo \(GitHub, post-audit\)/);
+
+  const headers = readFileSync(join(repoRoot, 'public/_headers'), 'utf8');
+  assert.match(headers, /^\/circuits\/deposit\/corresponding-source\.tar\.gz\r?\n\s+Content-Type:\s*application\/gzip/m);
+  assert.match(headers, /^\/circuits\/deposit\/THIRD-PARTY-LICENSES\.txt\r?\n\s+Content-Type:\s*text\/plain;\s*charset=utf-8/m);
+});
+
+test('R2-E (Finding E): main.ts tracks auto-filled vs manual verifier inputs and clears auto-filled inputs on disclosure change', () => {
+  const mainSrc = readFileSync(join(repoRoot, 'src/main.ts'), 'utf8');
+  assert.match(mainSrc, /verifyInputAutoFilled:\s*boolean/);
+  assert.match(mainSrc, /state\.verifyInputAutoFilled\s*=\s*true;/);
+  assert.match(mainSrc, /state\.verifyInputAutoFilled\s*=\s*false;/);
+  assert.match(
+    mainSrc,
+    /if\s*\(state\.verifyInputAutoFilled\)\s*\{[\s\S]*state\.verifyInputJson\s*=\s*'';[\s\S]*state\.verifyExpectedRoot\s*=\s*'';[\s\S]*state\.verifyResult\s*=\s*null;/
+  );
+});
+
+test('R2-F (Finding F): empty sanitized rate-history snapshots reject cleanly before indexing [0].id', async () => {
+  const entryAbi = parseAbi([
+    'function poolVault() view returns (address)',
+    'function assets(address) view returns (bool enabled, uint256 minAmount, uint256 vettingFeeBPS, uint256 maxRelayFee)',
+  ]);
+  const routerAbi = parseAbi([
+    'function VAULT() view returns (address)',
+    'function UNDERLYING() view returns (address)',
+    'function A_TOKEN() view returns (address)',
+    'function ZAP() view returns (address)',
+    'function quote(uint256 shares) view returns (uint256 underlyingNeeded)',
+    'function quoteWithdraw(uint256 shares) view returns (uint256 underlyingOut)',
+  ]);
+
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    const jsonResp = (data: unknown) =>
+      new Response(JSON.stringify(data), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    if (url.includes('/public-key')) return jsonResp({ publicKey: REPLAY_SNAPSHOT.aspPublicKey });
+    if (url.includes('/global/public/entrypoints')) {
+      return jsonResp({
+        pools: [
+          {
+            poolId: '3',
+            chainId: '56',
+            entrypoint: CONTRACTS.entrypoint,
+            poolVault: CONTRACTS.poolVault,
+            keystore: CONTRACTS.keystore,
+          },
+        ],
+      });
+    }
+    if (url.includes('/association-set/root')) return jsonResp({ root: REPLAY_SNAPSHOT.aspRoot });
+    if (url.includes('/ppusdc-rate-history')) {
+      // Exact Finding F repro: empty snapshots array
+      return jsonResp({
+        ppUsdcAddress: CONTRACTS.ppUSDT,
+        lastSyncedId: 0,
+        snapshots: [],
+      });
+    }
+    if (url.includes('/v1/details/evm/56')) {
+      return jsonResp({
+        id: 56,
+        name: 'BNB Smart Chain',
+        type: 'evm',
+        relayerAddress: CONTRACTS.exampleRecipient,
+        contracts: {
+          entrypoint: CONTRACTS.entrypoint,
+          poolVault: CONTRACTS.poolVault,
+          relay: CONTRACTS.privacyPoolRelay,
+          relaySwaps: CONTRACTS.relaySwaps,
+        },
+        swapsSupported: true,
+        processors: [CONTRACTS.ppRouter],
+        assets: [{ address: CONTRACTS.ppUSDT, ticker: 'ppUSDT' }],
+        yield: [
+          {
+            router: CONTRACTS.ppRouter,
+            zap: CONTRACTS.zap,
+            ppToken: CONTRACTS.ppUSDT,
+            ppDecimals: 18,
+            underlying: CONTRACTS.usdt,
+            underlyingSymbol: 'USDT',
+            underlyingDecimals: 18,
+          },
+        ],
+      });
+    }
+    if (url.includes('/v1/quote')) {
+      return jsonResp({
+        feeAmount: '56901985092668563',
+        txCost: '2650000',
+        gasPrice: '50000000',
+      });
+    }
+
+    const rpc = JSON.parse(String(init?.body ?? '{}')) as {
+      id: number;
+      method: string;
+      params: unknown[];
+    };
+    const okRpc = (result: unknown) => jsonResp({ jsonrpc: '2.0', id: rpc.id, result });
+    if (rpc.method === 'eth_chainId') return okRpc('0x38');
+    if (rpc.method === 'eth_getBlockByNumber') {
+      return okRpc({
+        number: '0x8585cc5',
+        hash: REPLAY_SNAPSHOT.blockHash,
+        timestamp: '0x69438f7d',
+      });
+    }
+    if (rpc.method === 'eth_getCode') return okRpc('0x60806040');
+    if (rpc.method === 'eth_call') {
+      const callObj = rpc.params[0] as { to: string; data: `0x${string}` };
+      const to = callObj.to.toLowerCase();
+      if (to === CONTRACTS.poolVault.toLowerCase()) {
+        const pvAbi = parseAbi([
+          'function paused() view returns (bool)',
+          'function depositVerifier() view returns (address)',
+          'function aspRegistry() view returns (address)',
+          'function keystore() view returns (address)',
+        ]);
+        const dec = decodeFunctionData({ abi: pvAbi, data: callObj.data });
+        if (dec.functionName === 'paused') return okRpc(encodeAbiParameters([{ type: 'bool' }], [false]));
+        if (dec.functionName === 'depositVerifier') {
+          return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.observedDepositVerifier]));
+        }
+        if (dec.functionName === 'aspRegistry') {
+          return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.aspRegistry]));
+        }
+        if (dec.functionName === 'keystore') {
+          return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.keystore]));
+        }
+      }
+      if (to === CONTRACTS.entrypoint.toLowerCase()) {
+        const dec = decodeFunctionData({ abi: entryAbi, data: callObj.data });
+        if (dec.functionName === 'poolVault') {
+          return okRpc(encodeFunctionResult({ abi: entryAbi, functionName: 'poolVault', result: CONTRACTS.poolVault }));
+        }
+        if (dec.functionName === 'assets') {
+          const isPpUsdt = String(dec.args[0]).toLowerCase() === CONTRACTS.ppUSDT.toLowerCase();
+          return okRpc(
+            encodeFunctionResult({
+              abi: entryAbi,
+              functionName: 'assets',
+              result: isPpUsdt ? [true, 10n * UNIT, 0n, 1200n * UNIT] : [false, 0n, 0n, 0n],
+            })
+          );
+        }
+      }
+      if (to === CONTRACTS.aspRegistry.toLowerCase()) {
+        return okRpc(encodeAbiParameters([{ type: 'uint256' }], [BigInt(REPLAY_SNAPSHOT.registryRoot)]));
+      }
+      if (to === CONTRACTS.ppRouter.toLowerCase()) {
+        const dec = decodeFunctionData({ abi: routerAbi, data: callObj.data });
+        if (dec.functionName === 'VAULT') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.ppUSDT]));
+        if (dec.functionName === 'UNDERLYING') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.usdt]));
+        if (dec.functionName === 'A_TOKEN') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.aBnbUSDT]));
+        if (dec.functionName === 'ZAP') return okRpc(encodeAbiParameters([{ type: 'address' }], [CONTRACTS.zap]));
+        if (dec.functionName === 'quote') {
+          return okRpc(encodeAbiParameters([{ type: 'uint256' }, { type: 'uint256' }], [dec.args[0], dec.args[0]]));
+        }
+        if (dec.functionName === 'quoteWithdraw') {
+          return okRpc(encodeAbiParameters([{ type: 'uint256' }], [dec.args[0]]));
+        }
+      }
+      if (to === CONTRACTS.ppUSDT.toLowerCase()) {
+        const ppAbi = parseAbi([
+          'function paused() view returns (bool)',
+          'function decimals() view returns (uint8)',
+          'function exchangeRate() view returns (uint256)',
+        ]);
+        const dec = decodeFunctionData({ abi: ppAbi, data: callObj.data });
+        if (dec.functionName === 'paused') return okRpc(encodeAbiParameters([{ type: 'bool' }], [false]));
+        if (dec.functionName === 'decimals') return okRpc(encodeAbiParameters([{ type: 'uint8' }], [18]));
+        if (dec.functionName === 'exchangeRate') {
+          return okRpc(encodeAbiParameters([{ type: 'uint256' }], [REPLAY_SNAPSHOT.currentExchangeRate]));
+        }
+      }
+      if (to === CONTRACTS.relaySwaps.toLowerCase()) {
+        return okRpc(encodeAbiParameters([{ type: 'bool' }], [true]));
+      }
+      if (to === CONTRACTS.aavePool.toLowerCase()) {
+        const aaveAbi = parseAbi([
+          'function getReserveData(address asset) view returns (uint256, uint128, uint128, uint128, uint128, uint128, uint40, uint16, address, address, address, address, uint128, uint128, uint128)',
+        ]);
+        return okRpc(
+          encodeFunctionResult({
+            abi: aaveAbi,
+            functionName: 'getReserveData',
+            result: [
+              0n,
+              0n,
+              14_764_503_506_427_307_790_526_560n,
+              0n,
+              0n,
+              0n,
+              0,
+              0,
+              CONTRACTS.aBnbUSDT,
+              CONTRACTS.usdt,
+              CONTRACTS.usdt,
+              CONTRACTS.usdt,
+              0n,
+              0n,
+              0n,
+            ],
+          })
+        );
+      }
+    }
+    throw new Error(`Unexpected mock request: ${url}`);
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () => fetchLivePublicSnapshot({ fetchImpl: mockFetch }),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /no usable historical reference observations/i);
+      assert.equal(err.message.includes('Cannot read properties of undefined'), false);
+      return true;
+    }
+  );
+});
+
+test('R2-G (Finding G): desktop receipt restores max-width 440px', () => {
+  const css = readFileSync(join(repoRoot, 'src/styles.css'), 'utf8');
+  assert.match(css, /--receipt-max:\s*440px;/);
 });
 
 // Restore original fetch on test module exit
