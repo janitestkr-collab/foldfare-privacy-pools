@@ -2,6 +2,12 @@
 
 **Can my ppUSDT gains cover the relay estimate and swap buffer before BNB conversion?**
 
+- **Live app**: https://foldfare.quiet-ledger-27a12e8884b5.workers.dev (Cloudflare Workers Static Assets, Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, commit `5703348`)
+- **80s live demo**: https://youtu.be/C4EiRdWHVRw (1080p60 CFR, captured strictly from the live app)
+- **Track**: BNB Privacy Hackathon — Privacy Pools v2 (`Private Payments, Swaps, and Yield`)
+
+![Foldfare showing 10 ppUSDT short 0.0254 USDT after unfolding the 30 bp swap buffer](docs/evidence/desktop-1440-10-short.png)
+
 Foldfare is a wallet-free, read-only web client for **Privacy Pools v2 on BNB Chain (chain ID 56)** built with `@0xbow/privacy-pools-v2-sdk@1.1.0`. It compares two standard public share quantities (`10` and `100 ppUSDT`) against public historical exchange-rate observations, generates and locally verifies a sample Groth16 deposit proof inside a same-origin Web Worker (`singleThread: true`), verifies that proof and a `+1` atomic-unit negative control against the live `PoolVault.depositVerifier()` contract via read-only `eth_call`, demonstrates one-time stealth receive address derivation (`SCHEME_CANONICAL`), and exports salted SHA-256 8-leaf Merkle reviewer copies with an offline verifier.
 
 No wallet connection, no signing, no approval transactions, and no broadcast transactions are performed.
@@ -19,7 +25,7 @@ npm run dev
 # Type-check, build production bundle (no source maps), and verify bundle/circuit SHA-256
 npm run build
 
-# Offline T01-T60 unit tests (outbound network blocked)
+# Offline T01-T60 + regression unit tests (77/77, outbound network blocked)
 npm test
 
 # Live BNB Chain mainnet + ASP + Relayer + verifier eth_call smoke check
@@ -28,6 +34,12 @@ npm run smoke:live
 # Headless Chrome CDP E2E (4 viewports, real Worker Groth16 + live verifier, mid-proof Clear + BFCache wipe)
 npm run e2e:cdp
 ```
+
+### Deployed-Origin Verification (`2026-12-18`)
+
+Verified on `https://foldfare.quiet-ledger-27a12e8884b5.workers.dev` (Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, built from audited commit `5703348faed46d45dd9c8d704a93c34f76b81e96`):
+- **Headers (13 routes)**: `/` `200` (single CSP + single `Cache-Control: no-store`, `no-referrer`, `nosniff`, `Permissions-Policy`), `/index.html` `307→/`, `/circuits/deposit/deposit.wasm` `200 application/wasm`, `/circuits/deposit/corresponding-source.tar.gz` `200 application/gzip`, `/circuits/deposit/THIRD-PARTY-LICENSES.txt` `200 text/plain; charset=utf-8`, `/circuits/deposit/LICENSE` & `PIN.md` & `THIRD-PARTY-NOTICES.md` & `groth16_pkey.zkey` & `groth16_vkey.json` `200`, `/_headers` & unknown path `404`.
+- **Chrome & Microsoft Edge CDP (`L01`)**: `0` external requests on load and before clicking Check, direct browser CORS to all 3 endpoints (`bsc-rpc.publicnode.com`, `api-v2.0xbow.io`, `relayer-v2-prod-149184580131.us-east1.run.app`), `440px` receipt width with 1-line `Covered by 0.2610 USDT`, in-browser Web Worker Groth16 proving (`1,360 ms` Chrome / `1,330 ms` Edge), live `PoolVault.depositVerifier()` (`0x6096…11C9`) pinned-block `eth_call` `original proof = true; value + 1 = false` (`140026395` / `140026427`), `0px` horizontal overflow across `1440×900`/`1366×768`/`390×844`/`360×800`, `0` console/page errors, and T58 `Clear` wipe. Real iOS Safari / WebKit (unavailable on Windows) remains **UNVERIFIED**.
 
 ## Architecture & Privacy Boundaries
 
@@ -50,7 +62,7 @@ Redistributed unmodified from `0xbow-io/privacy-pools-v2-monorepo` (`packages/ci
 
 ## License
 
-This combined application is licensed under **GPL-3.0-only** (`LICENSE`), while upstream `packages/circuits` (`0xbow-io/privacy-pools-v2-monorepo`) and `circomlib@2.0.5` are credited under **GPL-3.0-or-later** (see `THIRD-PARTY-NOTICES.md`, `public/circuits/deposit/THIRD-PARTY-LICENSES.txt`, and `public/circuits/deposit/PIN.md`). Same-origin corresponding circuit source is distributed directly at `public/circuits/deposit/corresponding-source.tar.gz`; the companion release repository (published post-audit) is `https://github.com/janitestkr-collab/foldfare-privacy-pools`. No `BUSL-1.1` Solidity contract source files are included.
+This combined application is licensed under **GPL-3.0-only** (`LICENSE`), while upstream `packages/circuits` (`0xbow-io/privacy-pools-v2-monorepo`) and `circomlib@2.0.5` are credited under **GPL-3.0-or-later** (see `THIRD-PARTY-NOTICES.md`, `public/circuits/deposit/THIRD-PARTY-LICENSES.txt`, and `public/circuits/deposit/PIN.md`). Same-origin corresponding circuit source is distributed directly at `public/circuits/deposit/corresponding-source.tar.gz` (SHA-256 verified at build time; `deposit.wasm`, `groth16_pkey.zkey`, and raw `groth16_vkey.json` are verified at both build time and runtime); the companion release repository is `https://github.com/janitestkr-collab/foldfare-privacy-pools`. No `BUSL-1.1` Solidity contract source files are included.
 
 ## Scope
 

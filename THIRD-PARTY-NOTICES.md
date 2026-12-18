@@ -19,7 +19,7 @@ This combined application repository is licensed under the GNU General Public Li
 - **Same-origin corresponding circuit source archive (`public/circuits/deposit/corresponding-source.tar.gz`):**
   - `SHA-256: 83b870e7de60190ac4159e3f13336ba8c2f018dd2052b77aae4a1c6303ae12ea` (`862,594` bytes, built deterministically from `third_party/0xbow-circuits/` with fixed `mtime=0`, `uid=0`, `gid=0`)
   - Contains `0xbow-circuits/deposit.circom`, `0xbow-circuits/templates/Deposit.circom`, `0xbow-circuits/package.json`, `0xbow-circuits/circomlib/LICENSE`, and the 7 imported `circomlib@2.0.5` circuit files.
-- **Modifications:** None. Circuit binaries and `.circom` sources are redistributed unmodified and verified by SHA-256 at runtime before proof generation or verification.
+- **Modifications:** None. Circuit binaries and `.circom` sources are redistributed unmodified. `deposit.wasm`, `groth16_pkey.zkey`, and raw `groth16_vkey.json` bytes are verified by SHA-256 at runtime before proof generation or verification (and at build time); `corresponding-source.tar.gz` is verified by SHA-256 at build time in `scripts/verify-bundle.mjs`.
 
 ## 2. `circomlib@2.0.5` (`GPL-3.0-or-later`)
 
