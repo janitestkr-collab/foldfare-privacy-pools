@@ -1,10 +1,14 @@
-# Foldfare v2.1 · local exit planner
+# Foldfare v2.2 · local exit planner
 
 **How much more gas can I pay before my ppUSDT exit falls short?**
 
 [Open Foldfare](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev) · BNB Privacy Hackathon · Privacy Pools v2 · Private Payments, Swaps, and Yield
 
-This walkthrough covers the v2.1 source. Run it locally for the exact revision. The [earlier 80-second demo](https://youtu.be/C4EiRdWHVRw) and archived deployment checks below show v1.
+This walkthrough uses the [live planner](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev/) with the Dec 18 replay. The [original video](https://youtu.be/C4EiRdWHVRw) shows v1.
+
+[![A 42.5 ppUSDT balance leaves 0.0780 USDT for extra gas. Break-even is 17.9879 ppUSDT. The table compares public SDK quotes with the model.](docs/evidence/desktop-1440-425-planner.png)](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev/)
+
+See the receipts for [10 shares](docs/evidence/desktop-1440-10-short.png) and [100 shares](docs/evidence/desktop-1440-100-covered.png), or open the [mobile planner](docs/evidence/mobile-360-reflow.png) and [mobile reviewer slip](docs/evidence/mobile-390-slip.png).
 
 ## One exit decision
 
@@ -22,6 +26,8 @@ With entry rate E, principal is `Q × E` and break-even is `(F × R + G) / (0.99
 **Reviewer copy** defaults to route and block only. For independent profit calculation, opt into quantity, reference, relay fee, calculation assumptions, extra gas and exit rate. Assumptions include any actual entry total. Add delta to compare the result. Divide atomic quantities and rates by `10^18` before using the formula. The offline verifier checks disclosed fields against the shared root. Missing inputs leave profit recalculation unavailable. **Save private JSON** includes all plan inputs and any completed checks. Keep that file private.
 
 ## Separate example deposit check
+
+[View the 42.5-share browser result and the fixed 10-share BNB Chain control](docs/evidence/desktop-proof-verifier.png)
 
 1. Generate a fresh example commitment and Groth16 deposit proof for Q with `@0xbow/privacy-pools-v2-sdk@1.1.0`. The browser verifies the proof and repeats with Q increased by one atomic unit. The proof binds the example note amount only. Dates, fees and exit math remain unsigned.
 2. Optionally read the live verifier. The amount is a **public signal**, so sending your proof via RPC would reveal it. Only a separate, fixed 10-share test vector and its +1 control go to `eth_call`. The browser resolves the verifier and reads its runtime bytecode with `eth_getCode` at the same block. A local EthereumJS EVM executes that code against your exact proof and +1 control. This stateless replay depends on the public RPC's response. The RPC sees your IP.
@@ -47,15 +53,15 @@ npm test
 # Live BNB Chain mainnet + ASP + Relayer + verifier eth_call smoke check
 npm run smoke:live
 
-# Headless Chrome CDP E2E (4 viewports, real Worker Groth16 + live verifier, mid-proof Clear + BFCache wipe)
-npm run e2e:cdp
+# List scripts, including the Chrome checks for four screen sizes
+npm run
 ```
 
 ### Archived v1 deployed-origin verification (`2026-12-18`)
 
-Verified on `https://foldfare.quiet-ledger-27a12e8884b5.workers.dev` (Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, built from audited commit `5703348faed46d45dd9c8d704a93c34f76b81e96`):
+Verified on `https://foldfare.quiet-ledger-27a12e8884b5.workers.dev` (Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, built from commit `5703348faed46d45dd9c8d704a93c34f76b81e96`):
 - **Headers (13 routes)**: `/` `200` (single CSP + single `Cache-Control: no-store`, `no-referrer`, `nosniff`, `Permissions-Policy`), `/index.html` `307→/`, `/circuits/deposit/deposit.wasm` `200 application/wasm`, `/circuits/deposit/corresponding-source.tar.gz` `200 application/gzip`, `/circuits/deposit/THIRD-PARTY-LICENSES.txt` `200 text/plain; charset=utf-8`, `/circuits/deposit/LICENSE` & `PIN.md` & `THIRD-PARTY-NOTICES.md` & `groth16_pkey.zkey` & `groth16_vkey.json` `200`, `/_headers` & unknown path `404`.
-- **Chrome & Microsoft Edge CDP (`L01`)**: `0` external requests on load and before clicking Check, direct browser CORS to all 3 endpoints (`bsc-rpc.publicnode.com`, `api-v2.0xbow.io`, `relayer-v2-prod-149184580131.us-east1.run.app`), `440px` receipt width with 1-line `Covered by 0.2610 USDT`, in-browser Web Worker Groth16 proving (`1,360 ms` Chrome / `1,330 ms` Edge), live `PoolVault.depositVerifier()` (`0x6096…11C9`) pinned-block `eth_call` `original proof = true; value + 1 = false` (`140026395` / `140026427`), `0px` horizontal overflow across `1440×900`/`1366×768`/`390×844`/`360×800`, `0` console/page errors, and T58 `Clear` wipe. Real iOS Safari / WebKit (unavailable on Windows) remains **UNVERIFIED**.
+- **Chrome & Microsoft Edge**: `0` external requests on load and before clicking Check, direct browser CORS to all 3 endpoints (`bsc-rpc.publicnode.com`, `api-v2.0xbow.io`, `relayer-v2-prod-149184580131.us-east1.run.app`), `440px` receipt width with 1-line `Covered by 0.2610 USDT`, in-browser Web Worker Groth16 proving (`1,360 ms` Chrome / `1,330 ms` Edge), live `PoolVault.depositVerifier()` (`0x6096…11C9`) pinned-block `eth_call` `original proof = true; value + 1 = false` (`140026395` / `140026427`), `0px` horizontal overflow across `1440×900`/`1366×768`/`390×844`/`360×800`, `0` console/page errors, and `Clear` wipe. Real iOS Safari / WebKit (unavailable on Windows) was not tested.
 
 ## Architecture & Privacy Boundaries
 
