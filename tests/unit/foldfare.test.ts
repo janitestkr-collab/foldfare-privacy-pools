@@ -51,6 +51,7 @@ import {
   verifyUnsignedYieldPreview,
 } from '../../src/domain/guards.ts';
 import { SessionLifecycle } from '../../src/domain/lifecycle.ts';
+import { entryRate, parseBalance, planExit } from '../../src/domain/planner.ts';
 import {
   DEFAULT_DISCLOSED_FIELDS,
   buildReviewerSlipPreview,
@@ -555,6 +556,37 @@ test('T47: parsed object vkey rejected while raw Uint8Array bytes pass', async (
   assert.ok(vkeyBytes instanceof Uint8Array);
 });
 
+test('Custom UTC entry, additional gas and first covered atomic share', () => {
+  const s = REPLAY_SNAPSHOT;
+  const entry = entryRate(s, '2026-09-11');
+  assert.equal(entry.exchangeRate, (s.observations[0]!.exchangeRate * 2n + s.observations[1]!.exchangeRate) / 3n);
+  const q = parseBalance('42.123456789012345678');
+  const base = planExit(s, entry, q, 0n);
+  const cost = planExit(s, entry, q, UNIT / 100n);
+  assert.ok(cost.comparison.ok && base.comparison.ok);
+  assert.equal(base.comparison.afterBufferUsdt - cost.comparison.afterBufferUsdt, UNIT / 100n);
+  assert.ok(cost.dragBps > base.dragBps && cost.threshold! > base.threshold!);
+  for (const offset of [-1n, 0n]) {
+    const { comparison } = planExit(s, entry, cost.threshold! + offset, UNIT / 100n);
+    assert.ok(comparison.ok);
+    assert.equal(comparison.deltaUsdt >= 0n, offset === 0n);
+  }
+  assert.equal(planExit(s, entryRate(s, '2026-12-18'), q, 0n).threshold, null);
+  assert.throws(() => parseBalance('100000.01'));
+  assert.throws(() => entryRate(s, '2026-09-03'));
+});
+
+test('Fractional balance binds the SDK commitment and value + 1 countercheck', async () => {
+  const sharesAtomic = parseBalance('42.123456789012345678');
+  const out = await generateAndVerifySampleDepositProof({
+    verifiedArtifacts: await verifyAllDepositArtifacts(loadRealCircuitBytes()),
+    sharesAtomic, mode: 'fresh-ephemeral',
+  });
+  assert.equal(BigInt(out.formattedProof.pubSignals[2]), sharesAtomic);
+  assert.equal(BigInt(out.formattedProof.pubSignals[0]), BigInt(out.commitment));
+  assert.ok(out.localVerified && !out.tamperedLocalVerified);
+});
+
 let cachedFixedProofOut: Awaited<ReturnType<typeof generateAndVerifySampleDepositProof>> | null =
   null;
 
@@ -563,9 +595,8 @@ async function getFixedProofOut() {
     const verified = await verifyAllDepositArtifacts(loadRealCircuitBytes());
     cachedFixedProofOut = await generateAndVerifySampleDepositProof({
       verifiedArtifacts: verified,
-      shareAmount: 10,
+      sharesAtomic: REPLAY_SNAPSHOT.quotes[10].shares,
       mode: 'fixed-vector',
-      quoteUnderlyingNeeded: REPLAY_SNAPSHOT.quotes[10].quoteUnderlyingNeeded,
     });
   }
   return cachedFixedProofOut;

@@ -3,7 +3,6 @@ import {
   ENDPOINTS,
   type PublicDataSnapshot,
   type RateObservation,
-  type StandardShareAmount,
 } from '../domain/constants.ts';
 import { formatAaveRayApr, formatExactUnits } from '../domain/decimal.ts';
 import type { SnapshotPresentation } from '../domain/guards.ts';
@@ -18,13 +17,13 @@ import {
 } from '../domain/reviewer-copy.ts';
 import type { SampleDepositProofOutput } from '../services/deposit-proof.ts';
 import type { StealthPreviewState } from '../services/stealth-preview.ts';
-import type { OnChainVerifierCheckResult } from '../services/verifier-rpc.ts';
+import type { PlanCheck } from '../services/plan-verifier.ts';
 
 export interface DrawersState {
   readonly openDrawers: Record<'refresh' | 'proof' | 'stealth' | 'reviewer', boolean>;
   readonly snapshot: PublicDataSnapshot;
   readonly presentation: SnapshotPresentation;
-  readonly shareAmount: StandardShareAmount;
+  readonly shareAmount: string;
   readonly observation: RateObservation;
   readonly comparison: ComparisonResult;
   readonly reviewerFields: ReviewerAllFields | null;
@@ -39,7 +38,7 @@ export interface DrawersState {
   readonly proofOutput: SampleDepositProofOutput | null;
   readonly proofMatchesCurrent: boolean;
   readonly verifierBusy: boolean;
-  readonly verifierResult: OnChainVerifierCheckResult | null;
+  readonly verifierResult: PlanCheck | null;
   readonly verifierMatchesCurrent: boolean;
   readonly verifierError: string | null;
   readonly displayedVerifierAddress: `0x${string}`;
@@ -235,8 +234,8 @@ export function renderDrawers(
     );
     appendKv(
       dl,
-      'Entrypoint quote(Q)',
-      `${formatExactUnits(state.snapshot.quotes[state.shareAmount].quoteUnderlyingNeeded, 18)} USDT`
+      'Public entry quotes · 10 / 100',
+      [state.snapshot.quotes[10], state.snapshot.quotes[100]].map(q => formatExactUnits(q.quoteUnderlyingNeeded) + ' USDT').join(' / ')
     );
     if (state.snapshot.aaveSupplyRateRay !== null) {
       const apr = formatAaveRayApr(state.snapshot.aaveSupplyRateRay);
@@ -260,16 +259,16 @@ export function renderDrawers(
       state.proofMatchesCurrent && state.verifierMatchesCurrent ? state.verifierResult : null;
 
     const hint = activeVerifier
-      ? activeVerifier.validProofAccepted && !activeVerifier.tamperedValueAccepted
-        ? 'Verifier: true / +1 false'
-        : 'Verifier checked'
+      ? activeVerifier.validProofAccepted && !activeVerifier.tamperedValueAccepted && activeVerifier.localAccepted && !activeVerifier.localTamperedAccepted
+        ? 'Local replay + public control passed'
+        : 'Check failed'
       : activeProof?.localVerified
         ? `Local verified (${activeProof.durationMs} ms)`
         : 'Same-origin Worker';
 
     const { details, body } = buildDrawer(
       'drawer-proof',
-      'Verify sample deposit proof',
+      'Check this amount · sample deposit',
       hint,
       state.openDrawers.proof,
       (open) => handlers.onDrawerToggle('proof', open)
@@ -279,7 +278,7 @@ export function renderDrawers(
       el(
         'p',
         'drawer-copy',
-        `Generates a real Groth16 deposit proof for a fresh ephemeral ${state.shareAmount} ppUSDT example note inside a same-origin Web Worker (singleThread: true) using SHA-256-verified circuit artifacts and the official SDK ProofService.`
+        `Generate a local SDK deposit proof for a fresh ${state.shareAmount} ppUSDT example note. The +1 test changes one atomic unit. Your exit remains an unsigned estimate. This checks neither ownership nor withdrawal eligibility.`
       )
     );
 
@@ -304,7 +303,7 @@ export function renderDrawers(
       const checkChainBtn = el(
         'button',
         'secondary-btn',
-        state.verifierBusy ? 'Calling BNB verifier…' : 'Check public proof on BNB Chain'
+        state.verifierBusy ? 'Checking verifier…' : 'Read BNB verifier & replay locally'
       );
       checkChainBtn.id = 'btn-check-verifier';
       checkChainBtn.type = 'button';
@@ -349,7 +348,7 @@ export function renderDrawers(
         el(
           'p',
           'drawer-copy',
-          `Before checking on-chain: clicking "Check public proof on BNB Chain" pins one BNB Chain hex block tag, queries PoolVault.depositVerifier() (last observed: ${state.displayedVerifierAddress}, ${state.displayedVerifierSourceNote}), and sends only the public proof coordinates and public signals above (plus standard network IP metadata) via two read-only eth_call checks at that same pinned block. You can stop at local verification.`
+          `Optional network check via ${ENDPOINTS.rpc}. The RPC sees your IP and a separate fixed 10-share test, never your proof. We read PoolVault.depositVerifier() and its bytecode at one block, then run your amount against that code locally.`
         )
       );
 
@@ -360,7 +359,7 @@ export function renderDrawers(
         const vr = activeVerifier;
         const vBlock = el(
           'div',
-          vr.validProofAccepted && !vr.tamperedValueAccepted
+          vr.validProofAccepted && !vr.tamperedValueAccepted && vr.localAccepted && !vr.localTamperedAccepted
             ? 'status-block'
             : 'status-block is-error'
         );
@@ -368,7 +367,7 @@ export function renderDrawers(
         const changedNote = vr.verifierAddressChanged
           ? ' Verifier address updated from snapshot observation.'
           : '';
-        vBlock.textContent = `Live verifier · Example note (${vr.verifierAddress}, resolved & checked at pinned block ${vr.blockNumber.toString()} / ${vr.blockTag}): original proof = ${String(vr.validProofAccepted)}; value + 1 (${vr.tamperedValueAtomic}) = ${String(vr.tamperedValueAccepted)}.${changedNote} No transaction broadcast.`;
+        vBlock.textContent = `Local EVM · ${state.shareAmount} ppUSDT = ${vr.localAccepted}, +1 = ${vr.localTamperedAccepted}. BNB read-only · fixed 10-share control (${vr.verifierAddress}, pinned block ${vr.blockNumber} / ${vr.blockTag}): original proof = ${vr.validProofAccepted}; value + 1 = ${vr.tamperedValueAccepted}.${changedNote} No transaction broadcast.`;
         body.appendChild(vBlock);
       }
 
@@ -621,9 +620,9 @@ export function buildReviewerFieldsFromState(params: {
     throw new Error('Cannot build reviewer copy without a valid comparison.');
   }
   return {
-    route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
+    route: 'BNB Chain (56) · ppUSDT to BNB (local pre-swap USDT estimate)',
     block: `${params.snapshot.blockNumber.toString()} · ${params.snapshot.blockHash}`,
-    reference: `id=${params.observation.id} · ${params.observation.timestamp} · rate=${params.observation.exchangeRate.toString()}`,
+    reference: `${params.observation.id === -2 ? 'interpolated' : params.observation.id === -1 ? 'block' : 'id=' + params.observation.id} · ${params.observation.timestamp} · rate=${params.observation.exchangeRate.toString()}`,
     quantity: params.comparison.quantityShares.toString(),
     fee: params.comparison.relayFeeShares.toString(),
     buffer: params.comparison.bufferShares.toString(),

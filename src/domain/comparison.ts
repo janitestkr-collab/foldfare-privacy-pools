@@ -19,6 +19,8 @@ export interface ComparisonInputs {
   readonly maxRelayFeeShares?: bigint;
   readonly afterRelayUsdt: bigint;
   readonly afterBufferUsdt: bigint;
+  /** Signed model spread, rounded only after comparing unrounded amounts. */
+  readonly modeledDeltaUsdt?: bigint;
   readonly mode: ComparisonMode;
   readonly hasMixedManualInput?: boolean;
 }
@@ -127,7 +129,7 @@ export function evaluateComparison(inputs: ComparisonInputs): ComparisonResult {
   );
   const gainBeforeFeeUsdt = inputs.grossWithdrawUsdt - referenceValueUsdt;
   const gainAfterFeeUsdt = inputs.afterRelayUsdt - referenceValueUsdt;
-  const deltaUsdt = inputs.afterBufferUsdt - referenceValueUsdt;
+  const deltaUsdt = inputs.modeledDeltaUsdt ?? inputs.afterBufferUsdt - referenceValueUsdt;
   const quoteVsWithdrawDiffAtomic =
     inputs.quoteUnderlyingNeeded - inputs.grossWithdrawUsdt;
 

@@ -1,14 +1,30 @@
-# Foldfare
+# Foldfare · local exit planner
 
 **Can my ppUSDT gains cover the relay estimate and swap buffer before BNB conversion?**
 
-- **Live app**: https://foldfare.quiet-ledger-27a12e8884b5.workers.dev (Cloudflare Workers Static Assets, Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, commit `5703348`)
+The custom planner runs from this source tree. The hosted app, video, screenshots and deployed-origin measurements below describe v1.
+
+- **v1 live app**: https://foldfare.quiet-ledger-27a12e8884b5.workers.dev (Cloudflare Workers Static Assets, Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, commit `5703348`)
 - **80s live demo**: https://youtu.be/C4EiRdWHVRw (1080p60 CFR, captured strictly from the live app)
 - **Track**: BNB Privacy Hackathon — Privacy Pools v2 (`Private Payments, Swaps, and Yield`)
 
 ![Foldfare showing 10 ppUSDT short 0.0254 USDT after unfolding the 30 bp swap buffer](docs/evidence/desktop-1440-10-short.png)
 
-Foldfare is a wallet-free, read-only web client for **Privacy Pools v2 on BNB Chain (chain ID 56)** built with `@0xbow/privacy-pools-v2-sdk@1.1.0`. It compares two standard public share quantities (`10` and `100 ppUSDT`) against public historical exchange-rate observations, generates and locally verifies a sample Groth16 deposit proof inside a same-origin Web Worker (`singleThread: true`), verifies that proof and a `+1` atomic-unit negative control against the live `PoolVault.depositVerifier()` contract via read-only `eth_call`, demonstrates one-time stealth receive address derivation (`SCHEME_CANONICAL`), and exports salted SHA-256 8-leaf Merkle reviewer copies with an offline verifier.
+Foldfare estimates the pre-swap USDT value of a **Privacy Pools v2** exit on BNB Chain (56). Try 10 or 100 ppUSDT, or enter 1–100,000 shares with up to 18 decimals. Pick a UTC entry day through the snapshot day. The planner shows days held, net proceeds, drag as a percentage of gross redemption and the first balance that covers costs. Expand **Compare balances** to compare 10, 50, 100, 500 and your input under the same assumptions.
+
+### Where the estimate comes from
+
+For balance Q, entry rate E and snapshot rate R in USDT/share, net USDT is `Q × R × 0.997 − F × R − G`. F is the larger of the two public relay fees in shares, held constant across balances. G is optional **additional** gas in USDT, default zero. Only include separately paid costs. The 30 bp buffer is a planning allowance. Actual fees, execution and swap output can differ.
+
+Break-even is `(F × R + G) / (0.997 × R − E)`, rounded **up** to one atomic share. A nonpositive denominator means no crossing with positive costs. The planner uses bigint arithmetic, compares before display rounding and rounds negative dust down. Rates between available UTC dates are linearly interpolated to the snapshot rate, with no extrapolation. Neither these rates nor the scaled redemption amounts are personalized router quotes. The 10-share minimum applies to new deposits.
+
+Try the Sep 4 replay with zero extra gas. Select the underlined **17.987903699891294711** threshold to apply the first covered balance. **Undo** restores your previous input. Changing the plan clears prior proof results.
+
+### Check this amount
+
+1. Generate a fresh example commitment and Groth16 deposit proof for Q with `@0xbow/privacy-pools-v2-sdk@1.1.0`. The browser verifies the proof and repeats with Q increased by one atomic unit. The proof binds the example note amount only. Dates, fees and exit math remain unsigned.
+2. Optionally read the live verifier. The amount is a **public signal**, so sending your proof via RPC would reveal it. Only a separate, fixed 10-share test vector and its +1 control go to `eth_call`. The browser resolves the verifier and reads its runtime bytecode with `eth_getCode` at the same block. A local EthereumJS EVM executes that code against your exact proof and +1 control. This stateless replay depends on the public RPC's response. The RPC sees your IP.
+3. **Save private JSON** includes your balance, date, model inputs, results and any completed checks, without secrets or proof bytes. Keep it private. For selective sharing use **Reviewer copy** instead.
 
 No wallet connection, no signing, no approval transactions, and no broadcast transactions are performed.
 
@@ -25,7 +41,7 @@ npm run dev
 # Type-check, build production bundle (no source maps), and verify bundle/circuit SHA-256
 npm run build
 
-# Offline T01-T60 + regression unit tests (77/77, outbound network blocked)
+# Offline planner, proof and regression tests (outbound network blocked)
 npm test
 
 # Live BNB Chain mainnet + ASP + Relayer + verifier eth_call smoke check
@@ -66,5 +82,4 @@ This combined application is licensed under **GPL-3.0-only** (`LICENSE`), while 
 
 ## Scope
 
-Examples compare pre-swap USDT value using an indicative relay fee and SDK buffer. Execution, liquidity and final BNB output are untested.
-The BNB Chain verifier checks a sample deposit proof by read-only call. No funds move, and no ASP membership or payment is claimed.
+The unsigned plan does not establish ownership, ASP membership, withdrawal eligibility, liquidity or final BNB output. No funds move.

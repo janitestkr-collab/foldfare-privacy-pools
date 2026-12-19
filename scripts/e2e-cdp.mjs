@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const DIST_DIR = resolve(process.cwd(), 'dist');
@@ -156,7 +157,7 @@ async function main() {
   const { server, port } = await startStaticServer();
   const baseUrl = `http://127.0.0.1:${port}/`;
   const debugPort = 9222 + Math.floor(Math.random() * 500);
-  const userDataDir = join(tmpdir(), `foldfare-cdp-${Date.now()}`);
+  const userDataDir = mkdtempSync(join(tmpdir(), 'foldfare-cdp-'));
   const chromePath = findChrome();
 
   const chrome = spawn(
@@ -174,6 +175,7 @@ async function main() {
     { stdio: 'ignore' }
   );
 
+  let browser;
   const consoleErrors = [];
   const pageErrors = [];
   const cspViolations = [];
@@ -187,10 +189,16 @@ async function main() {
     });
 
     const cdp = new CDPClient(ws);
+    browser = cdp;
     await cdp.send('Page.enable');
     await cdp.send('Runtime.enable');
     await cdp.send('Log.enable');
     await cdp.send('DOM.enable');
+    await cdp.send('Network.enable');
+    const external = [];
+    cdp.on('Network.requestWillBeSent', ({request}) => {
+      if (request.url.startsWith('https:')) external.push(request);
+    });
 
     cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p.type === 'error') {
@@ -326,8 +334,8 @@ async function main() {
       assert.equal(res.status, 200, `${rel} must be served with HTTP 200`);
     }
 
-    // 2. Laptop 1280x800 above-the-fold check
-    await setViewport(1280, 800, false);
+    // 2. Laptop 1366x768 above-the-fold check
+    await setViewport(1366, 768, false);
     await new Promise((r) => setTimeout(r, 200));
     const laptopCheck = await cdp.eval(`(() => {
       const h1 = document.getElementById('hero-heading').getBoundingClientRect();
@@ -339,7 +347,7 @@ async function main() {
       };
     })()`);
     assert.equal(laptopCheck.h1Visible, true);
-    assert.equal(laptopCheck.ctaVisible, true, 'Primary CTA must fit above fold at 1280x800');
+    assert.equal(laptopCheck.ctaVisible, true, 'Primary CTA must fit above fold at 1366x768');
     assert.equal(laptopCheck.overflowX, false);
 
     // 3. Click Compare 100 shares -> Covered by 0.2610 USDT on 1 line on desktop
@@ -450,7 +458,25 @@ async function main() {
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
 
     // 6. Real Same-Origin Worker Groth16 Proof + Live BNB Chain Verifier true / value+1 false + Finding 08 & 12
-    await setViewport(1440, 960, false);
+    const custom = '42.123456789012345678';
+    const atomic = custom.replace('.', '');
+    await cdp.eval(`(() => {
+      for (const [id, value] of [['balance','${custom}'],['entry','2026-09-11'],['gas','0.01']]) {
+        const input = document.getElementById(id);
+        input.value = value;
+        input.dispatchEvent(new Event('input'));
+      }
+      document.getElementById('sensitivity').open = true;
+      document.getElementById('open-proof').click();
+    })()`);
+    assert.equal(await cdp.eval("document.querySelectorAll('#amount-rows tr').length"), 5);
+    assert.match(await cdp.eval("document.getElementById('basis').textContent"), /Interpolated/);
+    for (const [w,h] of [[360,800],[390,844],[1366,768],[1440,900]]) {
+      await setViewport(w,h,w < 500);
+      const overflow = await cdp.eval('document.documentElement.scrollWidth - document.documentElement.clientWidth');
+      assert.equal(overflow, 0, 'Custom plan overflow at ' + w);
+      console.log('Custom plan', w, 'overflow', overflow);
+    }
     await cdp.eval(`(() => {
       document.getElementById('drawer-proof').open = true;
       document.getElementById('btn-generate-proof').click();
@@ -468,6 +494,8 @@ async function main() {
     assert.match(proofCheck.text, /true \(accepted\)/);
     assert.match(proofCheck.text, /false \(tamper rejected\)/);
     assert.match(proofCheck.text, /Double-flipped G2 rejected/);
+    assert.ok(proofCheck.text.includes(atomic));
+    assert.equal(external.length, 0, 'Private proof generation must stay local');
     assert.equal(proofCheck.hasUnsignedSummary, false, 'Unsigned yield summary must be hidden (Finding 08)');
 
     // Click Check public proof on BNB Chain (live eth_call) and confirm regenerate is locked while verifying (Finding 02)
@@ -481,18 +509,47 @@ async function main() {
 
     await waitForCondition(
       cdp,
-      `Boolean(document.getElementById('verifier-result-box'))`,
+      `document.getElementById('verifier-result-box')?.textContent || document.querySelector('#drawer-proof .is-error')?.textContent`,
       30_000
     );
-    const verifierText = await cdp.eval(`document.getElementById('verifier-result-box').textContent`);
+    const verifierText = await cdp.eval(`document.getElementById('verifier-result-box')?.textContent || document.querySelector('#drawer-proof .is-error')?.textContent`);
+    assert.ok(verifierText.includes('Local EVM · ' + custom + ' ppUSDT = true, +1 = false'), verifierText);
+    const calls = external.filter(r => r.postData).map(r => JSON.parse(r.postData));
+    const proofs = calls.filter(c => c.method === 'eth_call' && c.params[0].data.length > 10);
+    assert.deepEqual(proofs.map(c => BigInt('0x' + c.params[0].data.slice(-128,-64))).sort(),
+      [10n ** 19n, 10n ** 19n + 1n]);
+    assert.ok(calls.some(c => c.method === 'eth_getCode'));
+    assert.ok(!JSON.stringify(external).includes(BigInt(atomic).toString(16)));
+    const summary = await cdp.eval(`(async () => {
+      const click = HTMLAnchorElement.prototype.click;
+      const create = URL.createObjectURL;
+      let blob;
+      try {
+        HTMLAnchorElement.prototype.click = () => {};
+        URL.createObjectURL = b => { blob = b; return create.call(URL, b); };
+        document.getElementById('export-plan').click();
+        return JSON.parse(await blob.text());
+      } finally { HTMLAnchorElement.prototype.click = click; URL.createObjectURL = create; }
+    })()`);
+    assert.equal(summary.ppUSDT, custom);
+    assert.equal(summary.localSampleDeposit.valueAtomic, atomic);
+    assert.equal(summary.verifier.localReplay.plusOneAccepted, false);
+    console.log(verifierText);
     assert.match(verifierText, /pinned block \d+ \/ 0x[0-9a-fA-F]+/, 'Verifier result must show pinned hex block tag (Finding 12)');
     assert.match(verifierText, /original proof = true/);
     assert.match(verifierText, /= false/);
+    await setViewport(360,800,true);
+    assert.equal(await cdp.eval('document.documentElement.scrollWidth - document.documentElement.clientWidth'), 0);
+    await setViewport(1440,900,false);
 
     // Scroll proof drawer into view and capture evidence
     await cdp.eval(`document.getElementById('drawer-proof').scrollIntoView({ behavior: 'instant', block: 'start' })`);
     await new Promise((r) => setTimeout(r, 250));
     await capturePng(cdp, 'desktop-proof-verifier.png', false);
+    await cdp.eval("document.getElementById('threshold').click()");
+    assert.equal(await cdp.eval("document.getElementById('balance').value"), summary.breakEvenPpUSDT);
+    assert.equal(await cdp.eval("document.getElementById('receipt-verdict-heading').textContent"), 'Break-even 0.0000 USDT');
+    assert.equal(await cdp.eval("Boolean(document.getElementById('proof-results-list'))"), false);
 
     // 6b. Finding 02: Compare 100 -> Generate -> Undo during generation must cancel proof and never show 100-share proof on 10-share screen
     await cdp.eval(`(() => {
@@ -859,15 +916,20 @@ async function main() {
     assert.equal(consoleErrors.length, 0, `Console errors found: ${consoleErrors.join('; ')}`);
 
     console.log('CHROME CDP E2E PASSED: 4 viewports, real Worker Groth16 + live verifier true/false, stealth rotation, reviewer copy + offline verifier, mid-proof Clear + BFCache wipe, 0 CSP/console/page errors.');
-    ws.close();
   } finally {
-    chrome.kill('SIGKILL');
-    server.close();
-    try {
-      rmSync(userDataDir, { recursive: true, force: true });
-    } catch {
-      // ignore Windows locked temp cleanup race
+    if (chrome.exitCode === null && !chrome.signalCode) {
+      const stopped = new Promise(resolve => chrome.once('exit', resolve));
+      const fallback = setTimeout(() => chrome.kill('SIGKILL'), 5000);
+      if (browser) void browser.send('Browser.close').catch(() => {});
+      else chrome.kill('SIGKILL');
+      await stopped;
+      clearTimeout(fallback);
     }
+    browser?.ws.close();
+    server.close();
+    assert.equal(dirname(resolve(userDataDir)), resolve(tmpdir()));
+    await rm(userDataDir, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 });
+    assert.equal(existsSync(userDataDir), false);
   }
 }
 

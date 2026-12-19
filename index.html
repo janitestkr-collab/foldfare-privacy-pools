@@ -22,7 +22,7 @@
           <p id="header-context" class="meta-primary" role="status">
             Sep 4 reference · Dec 18 replay
           </p>
-          <p id="header-boundary" class="meta-secondary">Example · No funds move</p>
+          <p id="header-boundary" class="meta-secondary">Local plan · No funds move</p>
           <button
             id="btn-clear-header"
             type="button"
@@ -41,6 +41,43 @@
           Can my gains cover the exit?
         </h1>
 
+        <div class="plan-layout">
+        <section class="planner" aria-label="Local exit planner">
+          <div class="plan-line">
+            <label for="balance">Balance · ppUSDT</label>
+            <div>
+              <button class="quiet-btn" type="button" data-preset="10">10</button>
+              <button class="quiet-btn" type="button" data-preset="100">100</button>
+            </div>
+          </div>
+          <input id="balance" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" aria-describedby="plan-error" />
+          <div class="plan-line">
+            <label for="entry">Entry date · UTC</label>
+            <input id="entry" type="date" autocomplete="off" />
+          </div>
+          <div class="plan-line">
+            <label for="gas">Extra gas · USDT</label>
+            <input id="gas" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
+          </div>
+          <p id="plan-error" role="alert"></p>
+          <div id="plan-results">
+            <p id="basis"></p>
+            <div class="plan-line"><strong>Break-even · ppUSDT</strong><button id="threshold" type="button"></button></div>
+            <progress id="coverage" aria-label="Progress to break-even" max="10000"></progress>
+            <div class="plan-line"><span>Net exit estimate</span><strong id="payout"></strong></div>
+            <div class="plan-line"><span>Cost drag · % of gross</span><strong id="drag"></strong></div>
+            <details id="sensitivity">
+              <summary>Compare balances</summary>
+              <table><thead><tr><th>ppUSDT</th><th>Net USDT</th><th>Gain / loss</th></tr></thead>
+                <tbody id="amount-rows"></tbody>
+              </table>
+            </details>
+            <p class="plan-note">Balance stays here. We use the higher relay estimate from 10 and 100 shares plus a 0.30% swap buffer. Add gas only if paid separately.</p>
+            <button type="button" class="quiet-btn" id="open-proof">Check this amount ↓</button>
+            <button type="button" class="quiet-btn" id="export-plan">Save private JSON</button>
+          </div>
+        </section>
+        <div class="receipt-column">
         <div id="receipt-mount" class="receipt-mount"></div>
 
         <div class="hero-actions">
@@ -53,7 +90,7 @@
           </p>
 
           <div class="quick-controls" role="group" aria-label="Comparison controls">
-            <label for="select-reference-date" class="control-label">Reference date</label>
+            <label for="select-reference-date" class="control-label">Rate samples</label>
             <select id="select-reference-date" class="date-select"></select>
             <button id="btn-undo" type="button" class="quiet-btn" disabled>Undo</button>
             <button id="btn-reset" type="button" class="quiet-btn" disabled>Reset</button>
@@ -66,6 +103,8 @@
               Reviewer slip
             </button>
           </div>
+        </div>
+        </div>
         </div>
       </section>
 
@@ -81,7 +120,7 @@
           Execution, liquidity and final BNB output are untested.
         </p>
         <p class="scope-line">
-          The BNB Chain verifier checks a sample deposit proof by read-only call. No funds move,
+          Only a fixed 10-share control goes to BNB Chain. Your proof stays local. No funds move,
           and no ASP membership or payment is claimed.
         </p>
         <nav class="footer-links" aria-label="License and corresponding source">

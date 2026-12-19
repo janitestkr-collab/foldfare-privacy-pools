@@ -146,6 +146,7 @@ export interface PublicDataSnapshot {
   readonly rateHistoryPageOnly: boolean;
   readonly lastSyncedRateId: number;
   readonly observations: readonly RateObservation[];
+  readonly rateHistory?: readonly RateObservation[];
   readonly quotes: Record<StandardShareAmount, QuantityQuoteSnapshot>;
 }
 

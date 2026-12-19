@@ -12,8 +12,6 @@ import {
 import {
   CONTRACTS,
   FIXED_DEPOSIT_VECTOR,
-  UNIT,
-  type StandardShareAmount,
 } from '../domain/constants.ts';
 import { validateDepositProofRange } from '../domain/decimal.ts';
 import {
@@ -65,16 +63,15 @@ function randomEvmAddress(): `0x${string}` {
 
 export async function generateAndVerifySampleDepositProof(params: {
   readonly verifiedArtifacts: VerifiedDepositArtifacts;
-  readonly shareAmount: StandardShareAmount;
+  readonly sharesAtomic: bigint;
   readonly mode: 'fresh-ephemeral' | 'fixed-vector';
-  readonly quoteUnderlyingNeeded?: bigint;
   readonly prover?: Groth16Prover;
 }): Promise<SampleDepositProofOutput> {
   const started = performance.now();
   const value =
     params.mode === 'fixed-vector'
       ? FIXED_DEPOSIT_VECTOR.value
-      : BigInt(params.shareAmount) * UNIT;
+      : params.sharesAtomic;
   const tokenId = CONTRACTS.ppUSDT;
 
   const rangeCheck = validateDepositProofRange({ tokenId, value });
@@ -158,6 +155,10 @@ export async function generateAndVerifySampleDepositProof(params: {
 
   // G2 order sanity check: double-flipped G2 must differ from formattedProof.pB and reject locally (T50)
   const formatted = proofService.formatForChain(proofResult) as FormattedChainProof;
+  if (BigInt(proofResult.publicSignals[2]!) !== value || BigInt(formatted.pubSignals[2]) !== value ||
+      !localVerified || tamperedLocalVerified) {
+    throw new Error('Deposit proof failed amount or verification checks.');
+  }
   const piB0 = proofResult.proof.pi_b[0]!;
   const piB1 = proofResult.proof.pi_b[1]!;
   const piB2 = proofResult.proof.pi_b[2]!;

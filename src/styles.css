@@ -185,6 +185,68 @@ body {
   padding-left: max(var(--space-4), env(safe-area-inset-left));
 }
 
+.plan-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 392px) minmax(0, var(--receipt-max));
+  width: 100%;
+  justify-content: center;
+  align-items: start;
+  gap: clamp(24px, 5vw, 72px);
+}
+.planner, .receipt-column {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.planner { font-size: 0.9375rem; }
+.planner .quiet-btn { border-color: #a3aea0; }
+.planner .quiet-btn:hover { background: var(--paper); }
+.plan-line {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  margin-block: 8px;
+}
+.plan-line strong:last-child { text-align: right; }
+.planner input {
+  display: block;
+  width: 52%;
+  min-width: 0;
+  text-align: right;
+  background: var(--paper);
+  border: 1px solid #a3aea0;
+  border-radius: var(--radius-sm);
+  padding: 9px;
+  color: var(--ink);
+  font: inherit;
+  font-size: 1rem;
+}
+.planner #balance {
+  width: 100%;
+  text-align: left;
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+#threshold { color: var(--ink-brand); font-size: 0.875rem; }
+#threshold:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+#threshold { border: 0; padding: 0; text-align: right; font-weight: bold; background: none; overflow-wrap: anywhere; }
+#coverage { display: block; width: 100%; height: 10px; accent-color: var(--ink-brand); }
+.plan-note, #basis { color: var(--ink-muted); font-size: .8125rem; line-height: 1.45; }
+#plan-error, tr[data-verdict="Short"] td:last-child { color: var(--ink-short); }
+#sensitivity { border-block: 1px solid #bfc9bb; margin-top: 16px; }
+#sensitivity summary { cursor: pointer; font-weight: 600; padding-block: 12px; }
+#sensitivity table { width: 100%; table-layout: fixed; text-align: right; font-size: .8125rem; }
+#sensitivity :is(th,td) { padding: 5px 0; }
+#sensitivity :is(th,td):first-child { text-align: left; }
+#sensitivity tr:last-child td { font-weight: bold; }
+#sensitivity tr[data-verdict="Covered"] td:last-child { color: var(--ink-brand); }
+@media (max-width: 860px) {
+  .plan-layout { grid-template-columns: minmax(0, var(--receipt-max)); }
+  .planner { font-size: .875rem; }
+  #threshold { max-width: 60%; }
+}
 .hero-stage {
   max-width: var(--container-max);
   margin-inline: auto;
@@ -698,6 +760,7 @@ body {
 }
 
 .drawer-body {
+  overflow-wrap: anywhere;
   padding-top: var(--space-1);
   padding-right: var(--space-5);
   padding-bottom: var(--space-5);

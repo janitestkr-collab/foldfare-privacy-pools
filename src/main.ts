@@ -1,11 +1,12 @@
 import './polyfills.ts';
-import { evaluateSnapshotComparison } from './domain/comparison.ts';
+import { balance, entry, gas, getPlan, renderPlanner, type Inputs } from './ui/planner.ts';
+import { day, parseBalance } from './domain/planner.ts';
+import { formatTrimmedExactUnits as exact } from './domain/decimal.ts';
 import {
   ENDPOINTS,
   REPLAY_SNAPSHOT,
   UNIT,
   type PublicDataSnapshot,
-  type StandardShareAmount,
 } from './domain/constants.ts';
 import { deriveSnapshotPresentation } from './domain/guards.ts';
 import { SessionLifecycle } from './domain/lifecycle.ts';
@@ -24,11 +25,7 @@ import {
   deriveStealthReceivePreview,
   type StealthPreviewState,
 } from './services/stealth-preview.ts';
-import {
-  checkDepositProofOnChain,
-  deserializeChainProof,
-  type OnChainVerifierCheckResult,
-} from './services/verifier-rpc.ts';
+import { checkPlan, type PlanCheck } from './services/plan-verifier.ts';
 import {
   buildReviewerFieldsFromState,
   renderDrawers,
@@ -40,22 +37,22 @@ import type {
   ProverWorkerResponse,
 } from './workers/deposit-prover.worker.ts';
 
-interface UndoEntry {
-  readonly shareAmount: StandardShareAmount;
+interface UndoEntry extends Inputs {
+  readonly snapshot: PublicDataSnapshot;
   readonly observationId: number;
   readonly foldOpen: boolean;
   readonly slipOpen: boolean;
 }
 
 interface ProofBinding {
-  readonly shareAmount: StandardShareAmount;
+  readonly shareAmount: string;
   readonly snapshotKey: string;
   readonly commitment: string;
 }
 
-interface AppState {
+interface AppState extends Inputs {
   snapshot: PublicDataSnapshot;
-  shareAmount: StandardShareAmount;
+  control: SampleDepositProofOutput['formattedProof'] | null;
   observationId: number;
   foldOpen: boolean;
   slipOpen: boolean;
@@ -71,7 +68,7 @@ interface AppState {
   proofOutput: SampleDepositProofOutput | null;
   proofBinding: ProofBinding | null;
   verifierBusy: boolean;
-  verifierResult: OnChainVerifierCheckResult | null;
+  verifierResult: PlanCheck | null;
   verifierBinding: ProofBinding | null;
   verifierError: string | null;
   resolvedVerifierOverride: {
@@ -109,7 +106,10 @@ function disclosuresEqual(
 function createInitialState(): AppState {
   return {
     snapshot: REPLAY_SNAPSHOT,
-    shareAmount: 10,
+    shareAmount: '10',
+    entryDate: day(REPLAY_SNAPSHOT.observations[0]!.timestamp),
+    extraGas: '0',
+    control: null,
     observationId: REPLAY_SNAPSHOT.observations[0]!.id,
     foldOpen: false,
     slipOpen: false,
@@ -201,6 +201,7 @@ const lifecycle = new SessionLifecycle({
     cancelPendingAnnouncement();
     refreshSeq += 1;
     state = createInitialState();
+    (document.getElementById('sensitivity') as HTMLDetailsElement).open = false;
     lastRenderedFreshLive = false;
     announcerEl.textContent = '';
     // Explicitly clear any hidden slip band and residual DOM inputs/selects before re-render (Finding A / T58)
@@ -230,6 +231,7 @@ function cancelAndClearProofAndVerifier(): void {
   state.proofStage = null;
   state.proofError = null;
   state.proofOutput = null;
+  state.control = null;
   state.proofBinding = null;
   state.verifierBusy = false;
   state.verifierResult = null;
@@ -278,7 +280,7 @@ function isProofBoundToCurrent(): boolean {
     state.proofBinding.shareAmount === state.shareAmount &&
     state.proofBinding.snapshotKey === getSnapshotKey(state.snapshot) &&
     state.proofBinding.commitment === state.proofOutput.commitment &&
-    BigInt(state.proofOutput.valueAtomic) === BigInt(state.shareAmount) * UNIT
+    BigInt(state.proofOutput.valueAtomic) === parseBalance(state.shareAmount)
   );
 }
 
@@ -293,6 +295,9 @@ function isVerifierBoundToCurrent(): boolean {
 
 function pushUndoSnapshot(): void {
   state.lastUndo = {
+    snapshot: state.snapshot,
+    entryDate: state.entryDate,
+    extraGas: state.extraGas,
     shareAmount: state.shareAmount,
     observationId: state.observationId,
     foldOpen: state.foldOpen,
@@ -303,7 +308,8 @@ function pushUndoSnapshot(): void {
 function isDefaultComparison(): boolean {
   return (
     state.snapshot.source === 'replay' &&
-    state.shareAmount === 10 &&
+    state.shareAmount === '10' && state.extraGas === '0' &&
+    state.entryDate === day(REPLAY_SNAPSHOT.observations[0]!.timestamp) &&
     state.observationId === REPLAY_SNAPSHOT.observations[0]!.id &&
     !state.foldOpen &&
     !state.slipOpen &&
@@ -322,21 +328,28 @@ function syncDateSelect(): void {
     }
     dateSelectEl.appendChild(opt);
   }
-  dateSelectEl.value = String(getSelectedObservation().id);
+  dateSelectEl.value = state.entryDate === day(getSelectedObservation().timestamp)
+    ? String(state.observationId) : '';
 }
 
 function renderAll(): void {
-  const observation = getSelectedObservation();
-  const quote = state.snapshot.quotes[state.shareAmount];
   const presentation = deriveSnapshotPresentation({ snapshot: state.snapshot });
   lastRenderedFreshLive = presentation.isFreshLive;
-
-  const comparison = evaluateSnapshotComparison({
-    quote,
-    observation,
-    mode: presentation.comparisonMode,
-    maxRelayFeeShares: state.snapshot.maxRelayFeeShares,
-  });
+  const plan = renderPlanner(state.snapshot, state, getSelectedObservation(), presentation.verdictLocked);
+  syncDateSelect();
+  undoBtn.disabled = state.lastUndo === null;
+  resetBtn.disabled = isDefaultComparison();
+  toggleSlipBtn.disabled = !plan;
+  const nextAmount = plan?.shares === 10n * UNIT ? '100' : '10';
+  primaryCompareBtn.dataset.amount = nextAmount;
+  primaryCompareBtn.textContent = `Compare ${nextAmount} shares`;
+  if (!plan) {
+    headerContextEl.textContent = presentation.headerSuffix;
+    receiptMount.replaceChildren();
+    drawersMount.replaceChildren();
+    return;
+  }
+  const { observation, comparison } = plan;
 
   const reviewerFields =
     comparison.ok && !presentation.verdictLocked
@@ -349,19 +362,14 @@ function renderAll(): void {
 
   headerContextEl.textContent = `${observation.shortDate} reference · ${presentation.headerSuffix}`;
 
-  primaryCompareBtn.textContent =
-    state.shareAmount === 10 ? 'Compare 100 shares' : 'Compare 10 shares';
-
-  syncDateSelect();
-  undoBtn.disabled = state.lastUndo === null;
-  resetBtn.disabled = isDefaultComparison();
   toggleSlipBtn.setAttribute('aria-pressed', state.slipOpen ? 'true' : 'false');
 
   const normalizedDisclosures = normalizeSelectedDisclosures(state.selectedDisclosures);
 
   renderReceipt(receiptMount, {
     snapshot: state.snapshot,
-    shareAmount: state.shareAmount,
+    shareAmount: exact(plan.shares),
+    gasUsdt: plan.gasUsdt,
     observation,
     comparison,
     presentation,
@@ -399,7 +407,7 @@ function renderAll(): void {
     openDrawers: state.openDrawers,
     snapshot: state.snapshot,
     presentation,
-    shareAmount: state.shareAmount,
+    shareAmount: exact(plan.shares),
     observation,
     comparison,
     reviewerFields,
@@ -592,7 +600,7 @@ function handleGenerateProof(): void {
       return;
     }
     if (msg.type === 'result') {
-      if (BigInt(msg.output.valueAtomic) !== BigInt(expectedShareAmount) * UNIT) {
+      if (BigInt(msg.output.valueAtomic) !== parseBalance(expectedShareAmount)) {
         state.proofBusy = false;
         state.proofStage = null;
         state.proofError = 'Discarded proof whose public value did not match the selected share quantity.';
@@ -603,6 +611,7 @@ function handleGenerateProof(): void {
       state.proofBusy = false;
       state.proofStage = null;
       state.proofOutput = msg.output;
+      state.control = msg.control;
       state.proofBinding = {
         shareAmount: expectedShareAmount,
         snapshotKey: expectedSnapshotKey,
@@ -626,16 +635,11 @@ function handleGenerateProof(): void {
     renderAll();
   });
 
-  const quoteUnderlyingNeeded =
-    state.snapshot.quotes[expectedShareAmount].quoteUnderlyingNeeded.toString();
-
   const request: ProverWorkerRequest = {
     type: 'prove',
     gen: ticket.gen,
     baseUrl: window.location.href,
-    shareAmount: expectedShareAmount,
-    mode: 'fresh-ephemeral',
-    quoteUnderlyingNeededAtomic: quoteUnderlyingNeeded,
+    sharesAtomic: parseBalance(expectedShareAmount),
   };
   worker.postMessage(request);
 }
@@ -666,14 +670,13 @@ async function handleCheckProofOnChain(): Promise<void> {
     state.proofBinding?.commitment === bound.commitment;
 
   try {
-    const formatted = deserializeChainProof(proofToCheck.formattedProof);
-    if (formatted.pubSignals[2] !== BigInt(bound.shareAmount) * UNIT) {
-      throw new Error('Refused to send proof whose public value does not match active share amount.');
-    }
-    const result = await checkDepositProofOnChain({
+    if (!state.control) throw new Error('Generate the proof again.');
+    const result = await checkPlan({
       rpcUrl: ENDPOINTS.rpc,
       verifierAddress: snapshotExpectedVerifier,
-      proof: formatted,
+      control: state.control,
+      local: proofToCheck.formattedProof,
+      shares: parseBalance(bound.shareAmount),
       signal: ticket.signal,
     });
     if (!isBoundCurrent()) return;
@@ -686,8 +689,8 @@ async function handleCheckProofOnChain(): Promise<void> {
       snapshotKey: bound.snapshotKey,
     };
     announce(
-      result.validProofAccepted && !result.tamperedValueAccepted
-        ? `Live BNB Chain verifier accepted the original proof and rejected value plus one at block ${result.blockNumber.toString()}.`
+      result.validProofAccepted && !result.tamperedValueAccepted && result.localAccepted && !result.localTamperedAccepted
+        ? `Local replay and BNB public control passed at block ${result.blockNumber.toString()}.`
         : 'Live verifier returned an unexpected result.',
       ticket.wipeGen
     );
@@ -719,25 +722,18 @@ function handleGenerateStealth(): void {
 
 async function handleBuildAndSaveReviewerCopy(): Promise<void> {
   lifecycle.touchActivity();
-  const observation = getSelectedObservation();
-  const quote = state.snapshot.quotes[state.shareAmount];
+  const { observation, comparison } = getPlan(state.snapshot, state, getSelectedObservation());
   const presentation = deriveSnapshotPresentation({ snapshot: state.snapshot });
   if (!presentation.canSaveReviewerCopy) return;
 
   const selected = normalizeSelectedDisclosures(state.selectedDisclosures);
   if (selected.length === 0) return;
 
-  const comparison = evaluateSnapshotComparison({
-    quote,
-    observation,
-    mode: presentation.comparisonMode,
-    maxRelayFeeShares: state.snapshot.maxRelayFeeShares,
-  });
   if (!comparison.ok) return;
 
   const boundShareAmount = state.shareAmount;
   const boundSnapshotKey = getSnapshotKey(state.snapshot);
-  const boundObservationId = observation.id;
+  const boundObservationId = state.observationId;
   const ticket = lifecycle.beginOperation('reviewer-save');
 
   const isStillValid = () =>
@@ -883,25 +879,80 @@ async function handleRunOfflineVerifier(): Promise<void> {
   );
 }
 
-// Primary interactive controls
-primaryCompareBtn.addEventListener('click', () => {
+function editPlan(change: Partial<Inputs>, saveUndo = true) {
   lifecycle.touchActivity();
   cancelAndClearProofAndVerifier();
   invalidateReviewerCopy();
-  pushUndoSnapshot();
-  state.shareAmount = state.shareAmount === 10 ? 100 : 10;
-  state.foldOpen = state.shareAmount === 100;
+  if (saveUndo) pushUndoSnapshot();
+  Object.assign(state, change);
+  const sample = state.snapshot.observations.find(o => day(o.timestamp) === state.entryDate);
+  if (sample) state.observationId = sample.id;
+  state.foldOpen = state.shareAmount !== '10';
+  state.slipOpen = false;
   renderAll();
-  announce(`Switched comparison to ${state.shareAmount} ppUSDT.`);
+}
+
+for (const [field, key] of [[balance, 'shareAmount'], [entry, 'entryDate'], [gas, 'extraGas']] as const) {
+  let firstEdit = true;
+  field.addEventListener('focus', () => { firstEdit = true; });
+  field.addEventListener('input', () => {
+    editPlan({ [key]: field.value }, firstEdit);
+    firstEdit = false;
+  });
+}
+for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-preset]')) {
+  btn.addEventListener('click', () => editPlan({shareAmount: btn.dataset.preset!}));
+}
+document.getElementById('threshold')!.addEventListener('click', () => {
+  const { threshold } = getPlan(state.snapshot, state, getSelectedObservation());
+  if (threshold !== null) editPlan({ shareAmount: exact(threshold) });
+});
+primaryCompareBtn.addEventListener('click', () => {
+  editPlan({shareAmount: primaryCompareBtn.dataset.amount!});
+});
+
+document.getElementById('open-proof')!.addEventListener('click', () => {
+  state.openDrawers.proof = true;
+  renderAll();
+  document.querySelector<HTMLElement>('#drawer-proof summary')?.focus();
+  document.getElementById('drawer-proof')?.scrollIntoView({block:'start'});
+});
+
+document.getElementById('export-plan')!.addEventListener('click', () => {
+  const snapshot = state.snapshot;
+  const presentation = deriveSnapshotPresentation({snapshot});
+  if (presentation.verdictLocked) return;
+  const { comparison: c, observation, threshold, gasUsdt, dragBps } = getPlan(snapshot, state, getSelectedObservation());
+  if (!c.ok) return;
+  const proof = isProofBoundToCurrent() ? state.proofOutput : null;
+  const check = isVerifierBoundToCurrent() ? state.verifierResult : null;
+  const summary = {
+    scope: 'Private unsigned estimate only. No withdrawal proof, membership or execution.',
+    source: presentation.status, block: String(snapshot.blockNumber), asOf: snapshot.blockTimestamp,
+    entryDate: state.entryDate, interpolated: observation.id === -2,
+    entryRate: exact(observation.exchangeRate), exitRate: exact(snapshot.currentExchangeRate),
+    ppUSDT: exact(c.quantityShares), relayPpUSDT: exact(c.relayFeeShares), bufferBps: 30,
+    extraGasUsdt: exact(gasUsdt), dragBps: Number(dragBps),
+    breakEvenPpUSDT: threshold === null ? null : exact(threshold),
+    netUsdt: exact(c.afterBufferUsdt), deltaUsdt: exact(c.deltaUsdt),
+    localSampleDeposit: proof && { commitment: proof.commitment, valueAtomic: proof.valueAtomic,
+      accepted: proof.localVerified, plusOneAccepted: proof.tamperedLocalVerified },
+    verifier: check && { address: check.verifierAddress, block: String(check.blockNumber),
+      runtimeHash: check.runtimeHash,
+      localReplay: { accepted: check.localAccepted, plusOneAccepted: check.localTamperedAccepted },
+      rpcFixed10Only: { accepted: check.validProofAccepted, plusOneAccepted: check.tamperedValueAccepted } },
+  };
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(summary, null, 2)], {type:'application/json'}));
+  lifecycle.registerObjectUrl(link.href);
+  link.download = 'foldfare-private-plan.json';
+  link.click();
+  announce('Saved a private plan containing the balance and entry date.');
 });
 
 dateSelectEl.addEventListener('change', () => {
-  lifecycle.touchActivity();
-  cancelAndClearProofAndVerifier();
-  invalidateReviewerCopy();
-  pushUndoSnapshot();
-  state.observationId = Number(dateSelectEl.value);
-  renderAll();
+  const sample = state.snapshot.observations.find(o => o.id === Number(dateSelectEl.value));
+  if (sample) editPlan({entryDate: day(sample.timestamp)});
   announce(`Changed reference date to ${getSelectedObservation().shortDate}.`);
 });
 
@@ -914,6 +965,9 @@ undoBtn.addEventListener('click', () => {
   const prev = state.lastUndo;
   state.lastUndo = null;
   state.shareAmount = prev.shareAmount;
+  state.entryDate = prev.entryDate;
+  state.extraGas = prev.extraGas;
+  state.snapshot = prev.snapshot;
   state.observationId = prev.observationId;
   state.foldOpen = prev.foldOpen;
   state.slipOpen = prev.slipOpen;
@@ -929,7 +983,9 @@ resetBtn.addEventListener('click', () => {
   pushUndoSnapshot();
   state.snapshot = REPLAY_SNAPSHOT;
   state.resolvedVerifierOverride = null;
-  state.shareAmount = 10;
+  state.shareAmount = '10';
+  state.entryDate = day(REPLAY_SNAPSHOT.observations[0]!.timestamp);
+  state.extraGas = '0';
   state.observationId = REPLAY_SNAPSHOT.observations[0]!.id;
   state.foldOpen = false;
   state.slipOpen = false;

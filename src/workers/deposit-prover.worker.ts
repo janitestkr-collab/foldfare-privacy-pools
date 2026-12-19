@@ -1,7 +1,7 @@
 import '../polyfills.ts';
 import { buildBn128 } from 'ffjavascript';
 import { Groth16Prover } from '@0xbow/privacy-pools-v2-sdk';
-import type { StandardShareAmount } from '../domain/constants.ts';
+import { FIXED_DEPOSIT_VECTOR } from '../domain/constants.ts';
 import { fetchVerifiedDepositArtifacts } from '../services/circuit-integrity.ts';
 import {
   generateAndVerifySampleDepositProof,
@@ -12,9 +12,7 @@ export interface ProverWorkerRequest {
   readonly type: 'prove';
   readonly gen: number;
   readonly baseUrl: string;
-  readonly shareAmount: StandardShareAmount;
-  readonly mode: 'fresh-ephemeral' | 'fixed-vector';
-  readonly quoteUnderlyingNeededAtomic?: string;
+  readonly sharesAtomic: bigint;
 }
 
 export type ProverWorkerResponse =
@@ -27,6 +25,7 @@ export type ProverWorkerResponse =
       readonly type: 'result';
       readonly gen: number;
       readonly output: SampleDepositProofOutput;
+      readonly control: SampleDepositProofOutput['formattedProof'];
     }
   | {
       readonly type: 'error';
@@ -75,12 +74,14 @@ self.addEventListener('message', async (event: MessageEvent<ProverWorkerRequest>
 
     const output = await generateAndVerifySampleDepositProof({
       verifiedArtifacts,
-      shareAmount: msg.shareAmount,
-      mode: msg.mode,
-      quoteUnderlyingNeeded: msg.quoteUnderlyingNeededAtomic
-        ? BigInt(msg.quoteUnderlyingNeededAtomic)
-        : undefined,
+      sharesAtomic: msg.sharesAtomic,
+      mode: 'fresh-ephemeral',
       prover: new Groth16Prover(),
+    });
+
+    // Only this independent public test vector may leave the browser.
+    const control = await generateAndVerifySampleDepositProof({
+      verifiedArtifacts, sharesAtomic: FIXED_DEPOSIT_VECTOR.value, mode: 'fixed-vector',
     });
 
     // Scrub artifact copies before posting
@@ -92,6 +93,7 @@ self.addEventListener('message', async (event: MessageEvent<ProverWorkerRequest>
       type: 'result',
       gen: msg.gen,
       output,
+      control: control.formattedProof,
     } satisfies ProverWorkerResponse);
   } catch (err) {
     self.postMessage({

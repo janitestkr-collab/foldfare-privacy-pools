@@ -690,6 +690,7 @@ export async function fetchLivePublicSnapshot(params?: {
       rateHistoryPageOnly: sanitizedHistory.isFirstPageOnly,
       lastSyncedRateId: rateHistoryRes.lastSyncedId ?? 0,
       observations: curatedObs,
+      rateHistory: allObs,
       quotes: {
         10: quote10,
         100: quote100,

@@ -1,5 +1,5 @@
 import type { ComparisonResult } from '../domain/comparison.ts';
-import type { PublicDataSnapshot, RateObservation, StandardShareAmount } from '../domain/constants.ts';
+import type { PublicDataSnapshot, RateObservation } from '../domain/constants.ts';
 import { formatDisplayUnits } from '../domain/decimal.ts';
 import type { SnapshotPresentation } from '../domain/guards.ts';
 import {
@@ -10,7 +10,8 @@ import {
 
 export interface ReceiptViewModel {
   readonly snapshot: PublicDataSnapshot;
-  readonly shareAmount: StandardShareAmount;
+  readonly shareAmount: string;
+  readonly gasUsdt: bigint;
   readonly observation: RateObservation;
   readonly comparison: ComparisonResult;
   readonly presentation: SnapshotPresentation;
@@ -208,7 +209,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
     refs.onToggleFold = vm.onToggleFold;
   }
 
-  const isOpened = vm.shareAmount === 100 || vm.foldOpen;
+  const isOpened = vm.shareAmount === '100' || vm.foldOpen;
   refs.sheet.classList.toggle('is-opened', isOpened);
   refs.sheet.classList.toggle('is-folded', !isOpened);
   refs.body.classList.toggle('has-slip', vm.slipOpen);
@@ -252,15 +253,11 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
           : 'is-even'
     }`;
     refs.verdictHeading.textContent = vm.comparison.headlineVerdict;
-    refs.causeLine.textContent = vm.comparison.causeLine;
+    refs.causeLine.textContent = vm.comparison.causeLine + (vm.gasUsdt ? ' + extra gas' : '');
 
     if (vm.presentation.status === 'expired') {
       refs.scenarioNote.hidden = false;
       refs.scenarioNote.textContent = `Expired observation (block ${vm.snapshot.blockNumber.toString()}, older than 60s); refresh public data or Reset for the pinned Dec 18 replay.`;
-    } else if (vm.comparison.mode === 'scenario') {
-      refs.scenarioNote.hidden = false;
-      refs.scenarioNote.textContent =
-        'Scenario: mixed reference and example quote; actionable live markers removed.';
     } else {
       refs.scenarioNote.hidden = true;
       refs.scenarioNote.textContent = '';
@@ -275,7 +272,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
     } else {
       const items: readonly { readonly label: string; readonly value: string }[] = [
         {
-          label: `Public reference (${vm.observation.shortDate})`,
+          label: `Entry estimate (${vm.observation.shortDate})`,
           value: `${formatDisplayUnits(vm.comparison.referenceValueUsdt, 18, 4)} USDT`,
         },
         {
@@ -287,7 +284,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
           value: `${formatDisplayUnits(vm.comparison.afterRelayUsdt, 18, 4)} USDT`,
         },
         {
-          label: 'After 30 bp swap buffer',
+          label: vm.gasUsdt ? 'After buffer + gas' : 'After 30 bp swap buffer',
           value: `${formatDisplayUnits(vm.comparison.afterBufferUsdt, 18, 4)} USDT`,
         },
       ];

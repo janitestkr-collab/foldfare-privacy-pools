@@ -65,9 +65,8 @@ async function main() {
 
   const proofOut = await generateAndVerifySampleDepositProof({
     verifiedArtifacts,
-    shareAmount: 10,
+    sharesAtomic: snapshot.quotes[10].shares,
     mode: 'fixed-vector',
-    quoteUnderlyingNeeded: snapshot.quotes[10].quoteUnderlyingNeeded,
   });
   assert.equal(proofOut.localVerified, true);
   assert.equal(proofOut.tamperedLocalVerified, false);
