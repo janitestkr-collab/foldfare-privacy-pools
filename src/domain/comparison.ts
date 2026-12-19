@@ -13,6 +13,7 @@ export type ComparisonMode = 'replay' | 'live' | 'scenario';
 export interface ComparisonInputs {
   readonly quantityShares: bigint;
   readonly referenceRate: bigint;
+  readonly entryCostUsdt?: bigint;
   readonly grossWithdrawUsdt: bigint;
   readonly quoteUnderlyingNeeded: bigint;
   readonly relayFeeShares: bigint;
@@ -123,7 +124,7 @@ export function evaluateComparison(inputs: ComparisonInputs): ComparisonResult {
     return netCheck;
   }
 
-  const referenceValueUsdt = computeReferenceValueUsdt(
+  const referenceValueUsdt = inputs.entryCostUsdt ?? computeReferenceValueUsdt(
     inputs.quantityShares,
     inputs.referenceRate
   );

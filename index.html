@@ -59,20 +59,42 @@
             <label for="gas">Extra gas · USDT</label>
             <input id="gas" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
           </div>
+          <details id="overrides">
+            <summary>Use my relay fee or entry cost</summary>
+            <div class="plan-line">
+              <label for="relay-fee">Custom relay fee · ppUSDT</label>
+              <input id="relay-fee" placeholder="Estimated" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
+            </div>
+            <div class="plan-line">
+              <label for="entry-cost">Actual entry cost · USDT</label>
+              <input id="entry-cost" placeholder="By date" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
+            </div>
+            <p class="plan-note">Optional totals replace estimates across all balances. Clear either field to restore its estimate.</p>
+          </details>
           <p id="plan-error" role="alert"></p>
           <div id="plan-results">
             <p id="basis"></p>
             <div class="plan-line"><strong>Break-even · ppUSDT</strong><button id="threshold" type="button"></button></div>
             <progress id="coverage" aria-label="Progress to break-even" max="10000"></progress>
+            <div class="plan-line"><span>Extra-cost headroom</span><strong id="headroom" aria-live="polite"></strong></div>
+            <details id="precision"><summary>Exact break-even</summary><span id="exact-threshold"></span></details>
             <div class="plan-line"><span>Net exit estimate</span><strong id="payout"></strong></div>
             <div class="plan-line"><span>Cost drag · % of gross</span><strong id="drag"></strong></div>
+            <section id="public-quotes" aria-label="Public quote comparison">
+              <strong>SDK quoteWithdraw · pre-BNB swap</strong>
+              <p class="plan-note" id="quote-source"></p>
+              <table><thead><tr><th>ppUSDT</th><th>Relay<br>ppUSDT</th><th>SDK<br>USDT</th><th>Model<br>USDT</th></tr></thead>
+                <tbody id="quote-rows"></tbody>
+              </table>
+              <details><summary>Exact quotes and gross redemption</summary><div id="quote-detail"></div></details>
+            </section>
             <details id="sensitivity">
               <summary>Compare balances</summary>
               <table><thead><tr><th>ppUSDT</th><th>Net USDT</th><th>Gain / loss</th></tr></thead>
                 <tbody id="amount-rows"></tbody>
               </table>
             </details>
-            <p class="plan-note">Balance stays here. We use the higher relay estimate from 10 and 100 shares plus a 0.30% swap buffer. Add gas only if paid separately.</p>
+            <p class="plan-note">Inputs stay local. The model uses the higher public relay fee unless replaced. Add only separately paid gas.</p>
             <button type="button" class="quiet-btn" id="open-proof">Check this amount ↓</button>
             <button type="button" class="quiet-btn" id="export-plan">Save private JSON</button>
           </div>

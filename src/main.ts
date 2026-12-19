@@ -1,5 +1,5 @@
 import './polyfills.ts';
-import { balance, entry, gas, getPlan, renderPlanner, type Inputs } from './ui/planner.ts';
+import { balance, entry, gas, relayFee, entryCost, getPlan, renderPlanner, type Inputs } from './ui/planner.ts';
 import { day, parseBalance } from './domain/planner.ts';
 import { formatTrimmedExactUnits as exact } from './domain/decimal.ts';
 import {
@@ -108,7 +108,7 @@ function createInitialState(): AppState {
     snapshot: REPLAY_SNAPSHOT,
     shareAmount: '10',
     entryDate: day(REPLAY_SNAPSHOT.observations[0]!.timestamp),
-    extraGas: '0',
+    extraGas: '0', customFee: '', actualCost: '',
     control: null,
     observationId: REPLAY_SNAPSHOT.observations[0]!.id,
     foldOpen: false,
@@ -201,7 +201,7 @@ const lifecycle = new SessionLifecycle({
     cancelPendingAnnouncement();
     refreshSeq += 1;
     state = createInitialState();
-    (document.getElementById('sensitivity') as HTMLDetailsElement).open = false;
+    for (const panel of document.querySelectorAll<HTMLDetailsElement>('.planner details')) panel.open = false;
     lastRenderedFreshLive = false;
     announcerEl.textContent = '';
     // Explicitly clear any hidden slip band and residual DOM inputs/selects before re-render (Finding A / T58)
@@ -297,7 +297,7 @@ function pushUndoSnapshot(): void {
   state.lastUndo = {
     snapshot: state.snapshot,
     entryDate: state.entryDate,
-    extraGas: state.extraGas,
+    extraGas: state.extraGas, customFee: state.customFee, actualCost: state.actualCost,
     shareAmount: state.shareAmount,
     observationId: state.observationId,
     foldOpen: state.foldOpen,
@@ -308,7 +308,7 @@ function pushUndoSnapshot(): void {
 function isDefaultComparison(): boolean {
   return (
     state.snapshot.source === 'replay' &&
-    state.shareAmount === '10' && state.extraGas === '0' &&
+    state.shareAmount === '10' && state.extraGas === '0' && !state.customFee && !state.actualCost &&
     state.entryDate === day(REPLAY_SNAPSHOT.observations[0]!.timestamp) &&
     state.observationId === REPLAY_SNAPSHOT.observations[0]!.id &&
     !state.foldOpen &&
@@ -356,7 +356,7 @@ function renderAll(): void {
       ? buildReviewerFieldsFromState({
           snapshot: state.snapshot,
           observation,
-          comparison,
+          comparison, gasUsdt: plan.gasUsdt, overrides: plan.overrides,
         })
       : null;
 
@@ -369,7 +369,7 @@ function renderAll(): void {
   renderReceipt(receiptMount, {
     snapshot: state.snapshot,
     shareAmount: exact(plan.shares),
-    gasUsdt: plan.gasUsdt,
+    gasUsdt: plan.gasUsdt, overrides: plan.overrides,
     observation,
     comparison,
     presentation,
@@ -722,7 +722,7 @@ function handleGenerateStealth(): void {
 
 async function handleBuildAndSaveReviewerCopy(): Promise<void> {
   lifecycle.touchActivity();
-  const { observation, comparison } = getPlan(state.snapshot, state, getSelectedObservation());
+  const { observation, comparison, gasUsdt, overrides } = getPlan(state.snapshot, state, getSelectedObservation());
   const presentation = deriveSnapshotPresentation({ snapshot: state.snapshot });
   if (!presentation.canSaveReviewerCopy) return;
 
@@ -747,7 +747,7 @@ async function handleBuildAndSaveReviewerCopy(): Promise<void> {
   const fields = buildReviewerFieldsFromState({
     snapshot: state.snapshot,
     observation,
-    comparison,
+    comparison, gasUsdt, overrides,
   });
 
   try {
@@ -892,7 +892,8 @@ function editPlan(change: Partial<Inputs>, saveUndo = true) {
   renderAll();
 }
 
-for (const [field, key] of [[balance, 'shareAmount'], [entry, 'entryDate'], [gas, 'extraGas']] as const) {
+for (const [field, key] of [[balance, 'shareAmount'], [entry, 'entryDate'], [gas, 'extraGas'],
+  [relayFee, 'customFee'], [entryCost, 'actualCost']] as const) {
   let firstEdit = true;
   field.addEventListener('focus', () => { firstEdit = true; });
   field.addEventListener('input', () => {
@@ -922,7 +923,7 @@ document.getElementById('export-plan')!.addEventListener('click', () => {
   const snapshot = state.snapshot;
   const presentation = deriveSnapshotPresentation({snapshot});
   if (presentation.verdictLocked) return;
-  const { comparison: c, observation, threshold, gasUsdt, dragBps } = getPlan(snapshot, state, getSelectedObservation());
+  const { comparison: c, observation, threshold, gasUsdt, dragBps, overrides } = getPlan(snapshot, state, getSelectedObservation());
   if (!c.ok) return;
   const proof = isProofBoundToCurrent() ? state.proofOutput : null;
   const check = isVerifierBoundToCurrent() ? state.verifierResult : null;
@@ -930,6 +931,8 @@ document.getElementById('export-plan')!.addEventListener('click', () => {
     scope: 'Private unsigned estimate only. No withdrawal proof, membership or execution.',
     source: presentation.status, block: String(snapshot.blockNumber), asOf: snapshot.blockTimestamp,
     entryDate: state.entryDate, interpolated: observation.id === -2,
+    actualEntryCostUsdt: overrides.entryCostUsdt === undefined ? null : exact(overrides.entryCostUsdt),
+    customRelay: overrides.relayFeeShares !== undefined,
     entryRate: exact(observation.exchangeRate), exitRate: exact(snapshot.currentExchangeRate),
     ppUSDT: exact(c.quantityShares), relayPpUSDT: exact(c.relayFeeShares), bufferBps: 30,
     extraGasUsdt: exact(gasUsdt), dragBps: Number(dragBps),
@@ -967,6 +970,8 @@ undoBtn.addEventListener('click', () => {
   state.shareAmount = prev.shareAmount;
   state.entryDate = prev.entryDate;
   state.extraGas = prev.extraGas;
+  state.customFee = prev.customFee;
+  state.actualCost = prev.actualCost;
   state.snapshot = prev.snapshot;
   state.observationId = prev.observationId;
   state.foldOpen = prev.foldOpen;
@@ -986,6 +991,8 @@ resetBtn.addEventListener('click', () => {
   state.shareAmount = '10';
   state.entryDate = day(REPLAY_SNAPSHOT.observations[0]!.timestamp);
   state.extraGas = '0';
+  state.customFee = '';
+  state.actualCost = '';
   state.observationId = REPLAY_SNAPSHOT.observations[0]!.id;
   state.foldOpen = false;
   state.slipOpen = false;

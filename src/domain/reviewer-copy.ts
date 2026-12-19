@@ -1,6 +1,8 @@
 import { formatTrimmedExactUnits } from './decimal.ts';
 
-export const REVIEWER_COPY_VERSION = 'foldfare.reviewer-copy.v1' as const;
+const LEGACY_VERSION = 'foldfare.reviewer-copy.v1';
+export const REVIEWER_COPY_VERSION = 'foldfare.reviewer-copy.v2' as const;
+const LEAVES = 16;
 
 export const REVIEWER_FIELD_ORDER = [
   'route',
@@ -10,6 +12,9 @@ export const REVIEWER_FIELD_ORDER = [
   'fee',
   'buffer',
   'delta',
+  'assumptions',
+  'extraGas',
+  'exitRate',
   'version',
 ] as const;
 
@@ -18,22 +23,17 @@ export type DisclosableFieldKey = Exclude<ReviewerLeafKey, 'version'>;
 
 export const DEFAULT_DISCLOSED_FIELDS: readonly DisclosableFieldKey[] = ['route', 'block'];
 
-export const DISCLOSABLE_FIELD_ORDER: readonly DisclosableFieldKey[] = [
-  'route',
-  'block',
-  'reference',
-  'quantity',
-  'fee',
-  'buffer',
-  'delta',
+export const DISCLOSABLE_FIELD_ORDER = REVIEWER_FIELD_ORDER.filter(key => key !== 'version');
+const FIELD_COUNT = DISCLOSABLE_FIELD_ORDER.length;
+export const NUMERIC_DISCLOSURE_FIELDS: readonly DisclosableFieldKey[] = [
+  'quantity', 'fee', 'buffer', 'delta', 'assumptions', 'extraGas', 'exitRate',
 ];
 
-export const NUMERIC_DISCLOSURE_FIELDS: readonly DisclosableFieldKey[] = [
-  'quantity',
-  'fee',
-  'buffer',
-  'delta',
-];
+export function profitNotice(keys: readonly string[]): string {
+  return ['quantity', 'fee', 'reference', 'assumptions', 'extraGas', 'exitRate'].every(k => keys.includes(k))
+    ? 'A third party can recalculate the modeled pre-swap profit.'
+    : 'Third-party profit recalculation unavailable. Include quantity, fee, reference, assumptions, extra gas and exit rate.';
+}
 
 const EXPECTED_FIELD_META: Record<
   DisclosableFieldKey,
@@ -46,6 +46,9 @@ const EXPECTED_FIELD_META: Record<
   fee: { index: 4, type: 'bigint', unit: 'ppUSDT-atomic' },
   buffer: { index: 5, type: 'bigint', unit: 'ppUSDT-atomic' },
   delta: { index: 6, type: 'bigint', unit: 'USDT-atomic' },
+  assumptions: { index: 7, type: 'string', unit: 'model' },
+  extraGas: { index: 8, type: 'bigint', unit: 'USDT-atomic' },
+  exitRate: { index: 9, type: 'bigint', unit: 'USDT-atomic/ppUSDT' },
 };
 
 const ALLOWED_PAYLOAD_KEYS = new Set([
@@ -119,7 +122,7 @@ export function buildReviewerSlipPreview(params: {
   ) {
     caption = 'Route and block only';
   } else {
-    caption = `Disclosing ${selectedFields.length} of 7: ${selectedFields.join(', ')}`;
+    caption = `Disclosing ${selectedFields.length} of ${FIELD_COUNT}: ${selectedFields.join(', ')}`;
   }
 
   const lines: ReviewerSlipPreviewLine[] = selectedFields.map((key) => {
@@ -181,6 +184,17 @@ export function buildReviewerSlipPreview(params: {
           presaveValue: `${display} (${atomic})`,
         };
       }
+      case 'assumptions':
+        return { key, label: 'Calculation assumptions', value: params.fields.assumptions,
+          atomicValue: null, presaveValue: params.fields.assumptions };
+      case 'extraGas':
+      case 'exitRate': {
+        const unit = key === 'extraGas' ? 'USDT' : 'USDT/ppUSDT';
+        const value = formatTrimmedExactUnits(BigInt(params.fields[key])) + ' ' + unit;
+        const atomicValue = params.fields[key] + ' ' + EXPECTED_FIELD_META[key].unit;
+        return { key, label: key === 'extraGas' ? 'Extra gas' : 'Exit rate',
+          value, atomicValue, presaveValue: value + ' (' + atomicValue + ')' };
+      }
       case 'delta': {
         const display = `${formatTrimmedExactUnits(BigInt(params.fields.delta), 18)} USDT`;
         const atomic = `${params.fields.delta} USDT-atomic`;
@@ -226,6 +240,9 @@ export interface ReviewerAllFields {
   readonly fee: string;
   readonly buffer: string;
   readonly delta: string;
+  readonly assumptions: string;
+  readonly extraGas: string;
+  readonly exitRate: string;
 }
 
 export interface DisclosedLeafProof {
@@ -301,22 +318,21 @@ async function sha256Bytes(data: Uint8Array): Promise<Uint8Array> {
 }
 
 export function buildCanonicalLeafSpecs(fields: ReviewerAllFields): readonly ReviewerFieldSpec[] {
-  return [
-    { key: 'route', type: 'string', unit: 'chain+route', value: fields.route },
-    { key: 'block', type: 'string', unit: 'block+hash', value: fields.block },
-    { key: 'reference', type: 'string', unit: 'observation', value: fields.reference },
-    { key: 'quantity', type: 'bigint', unit: 'ppUSDT-atomic', value: fields.quantity },
-    { key: 'fee', type: 'bigint', unit: 'ppUSDT-atomic', value: fields.fee },
-    { key: 'buffer', type: 'bigint', unit: 'ppUSDT-atomic', value: fields.buffer },
-    { key: 'delta', type: 'bigint', unit: 'USDT-atomic', value: fields.delta },
-    { key: 'version', type: 'version', unit: 'schema', value: REVIEWER_COPY_VERSION },
-  ];
+  const leaves: ReviewerFieldSpec[] = DISCLOSABLE_FIELD_ORDER.map(key => ({
+    key, type: EXPECTED_FIELD_META[key].type, unit: EXPECTED_FIELD_META[key].unit, value: fields[key],
+  }));
+  // Pad the complete binary tree with public schema leaves, bound to their indices.
+  while (leaves.length < LEAVES) {
+    leaves.push({ key: 'version', type: 'version', unit: 'schema', value: REVIEWER_COPY_VERSION });
+  }
+  return leaves;
 }
 
 export async function hashReviewerLeaf(
   index: number,
   spec: ReviewerFieldSpec,
-  salt: Uint8Array
+  salt: Uint8Array,
+  version: string = REVIEWER_COPY_VERSION
 ): Promise<Uint8Array> {
   if (salt.length !== 32) {
     throw new Error('Reviewer leaf salt must be exactly 32 bytes.');
@@ -326,7 +342,7 @@ export async function hashReviewerLeaf(
   const preimage = concatBytes([
     LEAF_DOMAIN,
     indexBuf,
-    encodeLengthPrefixed(REVIEWER_COPY_VERSION),
+    encodeLengthPrefixed(version),
     encodeLengthPrefixed(spec.key),
     encodeLengthPrefixed(spec.type),
     encodeLengthPrefixed(spec.unit),
@@ -342,12 +358,11 @@ async function hashNode(left: Uint8Array, right: Uint8Array): Promise<Uint8Array
 
 export function generateReviewerSalts(): readonly Uint8Array[] {
   const salts: Uint8Array[] = [];
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < LEAVES; i++) {
     const s = new Uint8Array(32);
-    if (i < 7) {
+    if (i < FIELD_COUNT) {
       globalThis.crypto.getRandomValues(s);
     }
-    // Leaf 7 is the fixed version leaf (all-zero deterministic salt)
     salts.push(s);
   }
   return salts;
@@ -362,8 +377,11 @@ export function describeInferenceRisks(
     return ['No fields selected. Select at least one field to create a reviewer copy.'];
   }
   const warnings: string[] = [];
+  if (set.has('assumptions')) warnings.push('Assumptions reveal the actual total entry cost if supplied.');
+  if (set.has('extraGas')) warnings.push('Extra gas reveals the additional cost you entered.');
+  if (set.has('exitRate')) warnings.push('The exit rate can identify the snapshot.');
   if (set.has('quantity')) {
-    warnings.push('Quantity directly discloses which standard share amount was evaluated.');
+    warnings.push('Quantity directly discloses which share amount was evaluated.');
   }
   if (set.has('buffer')) {
     warnings.push('Buffer equals floor(quantity * 30 / 10000), allowing direct quantity recovery.');
@@ -375,7 +393,7 @@ export function describeInferenceRisks(
     warnings.push('Delta sign and magnitude distinguish the 10 vs 100 ppUSDT examples.');
   }
   if (set.has('fee')) {
-    warnings.push('Fee timing may narrow which relayer quote window was observed.');
+    warnings.push('Fee reveals the relay charge, including any custom input.');
   }
   if (set.has('reference')) {
     warnings.push(
@@ -409,49 +427,40 @@ export async function createReviewerCopy(params: {
   const specs = buildCanonicalLeafSpecs(params.fields);
   const ownedSalts = params.salts === undefined;
   const salts = params.salts ?? generateReviewerSalts();
-  if (salts.length !== 8) {
-    throw new Error('Expected 8 salts for 8-leaf Merkle tree.');
+  if (salts.length !== LEAVES) {
+    throw new Error('Expected one salt per Merkle leaf.');
   }
 
   try {
     const level0: Uint8Array[] = [];
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < LEAVES; i++) {
       params.signal?.throwIfAborted();
       level0.push(await hashReviewerLeaf(i, specs[i]!, salts[i]!));
       params.signal?.throwIfAborted();
     }
 
-    const level1: Uint8Array[] = [];
-    for (let i = 0; i < 8; i += 2) {
-      params.signal?.throwIfAborted();
-      level1.push(await hashNode(level0[i]!, level0[i + 1]!));
-      params.signal?.throwIfAborted();
+    const levels = [level0];
+    let current = level0;
+    while (current.length > 1) {
+      const next: Uint8Array[] = [];
+      for (let i = 0; i < current.length; i += 2) {
+        params.signal?.throwIfAborted();
+        next.push(await hashNode(current[i]!, current[i + 1]!));
+      }
+      levels.push(next);
+      current = next;
     }
-
-    const level2: Uint8Array[] = [];
-    for (let i = 0; i < 4; i += 2) {
-      params.signal?.throwIfAborted();
-      level2.push(await hashNode(level1[i]!, level1[i + 1]!));
-      params.signal?.throwIfAborted();
-    }
-
     params.signal?.throwIfAborted();
-    const rootBytes = await hashNode(level2[0]!, level2[1]!);
-    params.signal?.throwIfAborted();
-    const root = `0x${bytesToHex(rootBytes)}`;
+    const root = '0x' + bytesToHex(current[0]!);
 
     const normalizedSelected = normalizeSelectedDisclosures(params.disclose);
     const selectedSet = new Set(normalizedSelected);
     const disclosedFields: DisclosedLeafProof[] = [];
 
-    for (let idx = 0; idx < 7; idx++) {
+    for (let idx = 0; idx < FIELD_COUNT; idx++) {
       const spec = specs[idx]!;
       const key = spec.key as DisclosableFieldKey;
       if (!selectedSet.has(key)) continue;
-
-      const sib0Idx = idx ^ 1;
-      const sib1Idx = (idx >> 1) ^ 1;
-      const sib2Idx = (idx >> 2) ^ 1;
 
       disclosedFields.push({
         index: idx,
@@ -460,17 +469,10 @@ export async function createReviewerCopy(params: {
         unit: spec.unit,
         value: spec.value,
         saltHex: `0x${bytesToHex(salts[idx]!)}`,
-        siblings: [
-          { position: sib0Idx < idx ? 'left' : 'right', hash: `0x${bytesToHex(level0[sib0Idx]!)}` },
-          {
-            position: sib1Idx < idx >> 1 ? 'left' : 'right',
-            hash: `0x${bytesToHex(level1[sib1Idx]!)}`,
-          },
-          {
-            position: sib2Idx < idx >> 2 ? 'left' : 'right',
-            hash: `0x${bytesToHex(level2[sib2Idx]!)}`,
-          },
-        ],
+        siblings: levels.slice(0, -1).map((level, depth) => {
+          const pos = idx >> depth;
+          return { position: pos & 1 ? 'left' : 'right', hash: '0x' + bytesToHex(level[pos ^ 1]!) };
+        }),
       });
     }
 
@@ -478,9 +480,9 @@ export async function createReviewerCopy(params: {
       version: REVIEWER_COPY_VERSION,
       root,
       disclosedFields,
-      omittedFieldCount: 7 - disclosedFields.length,
-      boundary:
-        'Consistent only with an already-shared root. Not an issuer signature, proof of funds, ASP approval, or Solidity proof.',
+      omittedFieldCount: FIELD_COUNT - disclosedFields.length,
+      boundary: profitNotice(normalizedSelected) +
+        ' Consistent only with an already-shared root. Not an issuer signature, proof of funds, ASP approval, or Solidity proof.',
     };
 
     return { payload, disposableBuffers: salts };
@@ -525,7 +527,10 @@ export async function verifyReviewerCopy(
   }
 
   const p = payload as Partial<ReviewerCopyPayload>;
-  if (p.version !== REVIEWER_COPY_VERSION) {
+  const legacy = rawObj.version === LEGACY_VERSION;
+  const count = legacy ? 7 : FIELD_COUNT;
+  const depth = legacy ? 3 : Math.log2(LEAVES);
+  if (!legacy && p.version !== REVIEWER_COPY_VERSION) {
     errors.push(`Unsupported reviewer copy version: ${String(p.version)}.`);
   }
   if (typeof p.root !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(p.root)) {
@@ -537,16 +542,16 @@ export async function verifyReviewerCopy(
   if (
     !Array.isArray(p.disclosedFields) ||
     p.disclosedFields.length === 0 ||
-    p.disclosedFields.length > 7
+    p.disclosedFields.length > count
   ) {
-    errors.push('Reviewer copy must disclose between 1 and 7 fields.');
+    errors.push('Invalid number of disclosed fields.');
   }
   if (
     typeof p.omittedFieldCount !== 'number' ||
     !Number.isInteger(p.omittedFieldCount) ||
-    (Array.isArray(p.disclosedFields) && p.omittedFieldCount !== 7 - p.disclosedFields.length)
+    (Array.isArray(p.disclosedFields) && p.omittedFieldCount !== count - p.disclosedFields.length)
   ) {
-    errors.push('Reviewer copy omittedFieldCount does not match 7 minus disclosed field count.');
+    errors.push('Reviewer copy omittedFieldCount does not match schema and disclosed field count.');
   }
 
   if (errors.length > 0) {
@@ -584,7 +589,7 @@ export async function verifyReviewerCopy(
       typeof field.index !== 'number' ||
       !Number.isInteger(field.index) ||
       field.index < 0 ||
-      field.index > 6 ||
+      field.index >= count ||
       typeof field.key !== 'string' ||
       REVIEWER_FIELD_ORDER[field.index] !== field.key
     ) {
@@ -625,13 +630,13 @@ export async function verifyReviewerCopy(
       errors.push(`Field "${key}" must include a 32-byte 0x-prefixed saltHex.`);
       continue;
     }
-    if (!Array.isArray(field.siblings) || field.siblings.length !== 3) {
-      errors.push(`Field "${key}" must include exactly 3 Merkle siblings.`);
+    if (!Array.isArray(field.siblings) || field.siblings.length !== depth) {
+      errors.push(`Field "${key}" must include exactly ${depth} Merkle siblings.`);
       continue;
     }
 
     let siblingError = false;
-    for (let lvl = 0; lvl < 3; lvl++) {
+    for (let lvl = 0; lvl < depth; lvl++) {
       const sib = field.siblings[lvl] as unknown;
       if (!sib || typeof sib !== 'object' || Array.isArray(sib)) {
         errors.push(`Field "${key}" sibling[${lvl}] must be an object.`);
@@ -679,7 +684,7 @@ export async function verifyReviewerCopy(
           unit: field.unit,
           value: field.value,
         },
-        salt
+        salt, p.version
       );
       for (const sib of field.siblings) {
         const sibBytes = hexToBytes(sib.hash);

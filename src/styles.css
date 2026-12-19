@@ -236,10 +236,15 @@ body {
 .plan-note, #basis { color: var(--ink-muted); font-size: .8125rem; line-height: 1.45; }
 #plan-error, tr[data-verdict="Short"] td:last-child { color: var(--ink-short); }
 #sensitivity { border-block: 1px solid #bfc9bb; margin-top: 16px; }
-#sensitivity summary { cursor: pointer; font-weight: 600; padding-block: 12px; }
-#sensitivity table { width: 100%; table-layout: fixed; text-align: right; font-size: .8125rem; }
-#sensitivity :is(th,td) { padding: 5px 0; }
-#sensitivity :is(th,td):first-child { text-align: left; }
+#headroom { color: var(--ink-brand); }
+#headroom[data-verdict="Short"] { color: var(--ink-short); }
+#public-quotes { border-top: 1px solid #bfc9bb; padding-top: 12px; margin-top: 12px; }
+#public-quotes th { font-size: .75rem; color: var(--ink-muted); }
+#quote-detail, #precision { font-size: .8125rem; line-height: 1.5; }
+.planner summary { cursor: pointer; font-weight: 600; padding-block: 12px; }
+.planner table { width: 100%; table-layout: fixed; text-align: right; font-size: .8125rem; }
+.planner :is(th,td) { padding: 5px 0; }
+.planner :is(th,td):first-child { text-align: left; }
 #sensitivity tr:last-child td { font-weight: bold; }
 #sensitivity tr[data-verdict="Covered"] td:last-child { color: var(--ink-brand); }
 @media (max-width: 860px) {

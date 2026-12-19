@@ -1,3 +1,4 @@
+import type { Overrides } from '../domain/planner.ts';
 import type { ComparisonResult } from '../domain/comparison.ts';
 import {
   ENDPOINTS,
@@ -8,7 +9,7 @@ import { formatAaveRayApr, formatExactUnits } from '../domain/decimal.ts';
 import type { SnapshotPresentation } from '../domain/guards.ts';
 import {
   buildReviewerSlipPreview,
-  describeInferenceRisks,
+  describeInferenceRisks, profitNotice, DISCLOSABLE_FIELD_ORDER,
   normalizeSelectedDisclosures,
   type DisclosableFieldKey,
   type ReviewerAllFields,
@@ -439,7 +440,7 @@ export function renderDrawers(
     const { details, body } = buildDrawer(
       'drawer-reviewer',
       'Reviewer copy & offline verifier',
-      `${normalizedSelected.length} of 7 fields`,
+      `${normalizedSelected.length} of ${DISCLOSABLE_FIELD_ORDER.length} fields`,
       state.openDrawers.reviewer,
       (open) => handlers.onDrawerToggle('reviewer', open)
     );
@@ -448,7 +449,7 @@ export function renderDrawers(
       el(
         'p',
         'drawer-copy',
-        'Select which fields to reveal in a salted SHA-256 8-leaf Merkle reviewer copy. Defaults to route and block only. Groth16 proof bytes are always excluded because their public signals expose share quantity.'
+        'Select which fields to reveal in a salted SHA-256 16-leaf Merkle reviewer copy. Defaults to route and block only. Groth16 proof bytes are always excluded because their public signals expose share quantity.'
       )
     );
 
@@ -460,6 +461,9 @@ export function renderDrawers(
       { key: 'fee', label: 'Relay fee estimate' },
       { key: 'buffer', label: '30 bp swap buffer' },
       { key: 'delta', label: 'Pre-swap USDT delta' },
+      { key: 'assumptions', label: 'Calculation assumptions (incl. actual cost)' },
+      { key: 'extraGas', label: 'Extra gas · USDT' },
+      { key: 'exitRate', label: 'Exit rate · USDT/ppUSDT' },
     ];
 
     const grid = el('div', 'checkbox-grid');
@@ -496,7 +500,7 @@ export function renderDrawers(
     const risks = describeInferenceRisks(normalizedSelected);
     const riskBlock = el('div', 'status-block');
     riskBlock.id = 'reviewer-risk-block';
-    riskBlock.textContent = risks.join(' ');
+    riskBlock.textContent = risks.join(' ') + ' ' + profitNotice(normalizedSelected);
     body.appendChild(riskBlock);
 
     if (state.presentation.verdictHeldReason) {
@@ -602,7 +606,7 @@ export function renderDrawers(
       const box = el('div', vr.valid ? 'status-block' : 'status-block is-error');
       box.id = 'reviewer-verify-result';
       box.textContent = vr.valid
-        ? `Verified offline (${vr.verifiedKeys.join(', ')}) against root ${vr.root}. Guarantees consistency with this root only; not an issuer signature or ASP approval.`
+        ? `Verified offline (${vr.verifiedKeys.join(', ')}) against root ${vr.root}. ${profitNotice(vr.verifiedKeys)} Guarantees consistency with this root only; not an issuer signature or ASP approval.`
         : `Verification failed: ${vr.errors.join(' ')}`;
       body.appendChild(box);
     }
@@ -612,6 +616,8 @@ export function renderDrawers(
 }
 
 export function buildReviewerFieldsFromState(params: {
+  readonly gasUsdt: bigint;
+  readonly overrides: Overrides;
   readonly snapshot: PublicDataSnapshot;
   readonly observation: RateObservation;
   readonly comparison: ComparisonResult;
@@ -627,5 +633,11 @@ export function buildReviewerFieldsFromState(params: {
     fee: params.comparison.relayFeeShares.toString(),
     buffer: params.comparison.bufferShares.toString(),
     delta: params.comparison.deltaUsdt.toString(),
+    extraGas: params.gasUsdt.toString(),
+    exitRate: params.snapshot.currentExchangeRate.toString(),
+    assumptions: '18 decimals. Profit = floor((quantity × 0.997 − fee) × exitRate − extraGas − entry) in atomic USDT, using token units before rounding. ' +
+      (params.overrides.entryCostUsdt === undefined ? 'Entry = quantity × reference rate.' :
+        'Entry = ' + formatExactUnits(params.overrides.entryCostUsdt) + ' USDT total.') +
+      (params.overrides.relayFeeShares === undefined ? ' Higher public fee.' : ' Custom fee.'),
   };
 }

@@ -51,6 +51,7 @@ import {
   verifyUnsignedYieldPreview,
 } from '../../src/domain/guards.ts';
 import { SessionLifecycle } from '../../src/domain/lifecycle.ts';
+import { formatDisplayUnits } from '../../src/domain/decimal.ts';
 import { entryRate, parseBalance, planExit } from '../../src/domain/planner.ts';
 import {
   DEFAULT_DISCLOSED_FIELDS,
@@ -676,9 +677,59 @@ test('T53: tampered unsigned yield destination or calldata fails guard (hides pr
   );
 });
 
+const reviewerModel = { assumptions: 'Standard model', extraGas: '0', exitRate: '1006212731102114002' };
+
+test('Custom relay replaces the public fee even at zero', () => {
+  const s = REPLAY_SNAPSHOT;
+  const q = parseBalance('42.5');
+  for (const fee of [0n, UNIT / 10n]) {
+    const { comparison: c } = planExit(s, s.observations[0]!, q, 0n, { relayFeeShares: fee });
+    assert.ok(c.ok);
+    assert.equal(c.afterRelayUsdt, (q - fee) * s.currentExchangeRate / UNIT);
+    assert.equal(c.relayFeeShares, fee);
+  }
+});
+
+test('A fixed entry total replaces the interpolated basis without reducing payout', () => {
+  const s = REPLAY_SNAPSHOT;
+  const entry = entryRate(s, '2026-11-12');
+  assert.deepEqual(entry.bounds, ['2026-10-16', '2026-12-18']);
+  const q = parseBalance('42.5');
+  const original = planExit(s, entry, q, 0n);
+  const override = { entryCostUsdt: 42n * UNIT };
+  const { comparison: c, threshold } = planExit(s, entry, q, 0n, override);
+  assert.ok(original.comparison.ok && c.ok && threshold);
+  assert.equal(c.afterBufferUsdt, original.comparison.afterBufferUsdt);
+  assert.equal(c.deltaUsdt, c.afterBufferUsdt - override.entryCostUsdt);
+  assert.ok(planExit(s, entry, threshold, 0n, override).headroomUsdt >= 0n);
+  assert.ok(planExit(s, entry, threshold - 1n, 0n, override).headroomUsdt < 0n);
+});
+
+test('42.5 shares flip from headroom to shortfall at 0.08 extra gas', () => {
+  const s = REPLAY_SNAPSHOT;
+  const calc = (gas: bigint) => planExit(s, s.observations[0]!, parseBalance('42.5'), gas);
+  assert.equal(calc(0n).threshold, 17987903699891294711n);
+  assert.equal(formatDisplayUnits(calc(0n).headroomUsdt), '0.0780');
+  assert.equal(formatDisplayUnits(calc(8n * UNIT / 100n).headroomUsdt), '-0.0020');
+});
+
+test('Reviewer calculation fields are opt-in and included in offline verification', async () => {
+  const fields = { route: 'BNB', block: '140008501', reference: 'Sep 4', quantity: '425',
+    fee: '1', buffer: '1', delta: '2', assumptions: 'Private total cost', extraGas: '59', exitRate: '102' };
+  const { payload: minimal } = await createReviewerCopy({ fields, disclose: DEFAULT_DISCLOSED_FIELDS });
+  assert.deepEqual(minimal.disclosedFields.map(f => f.key), ['route', 'block']);
+  assert.match(minimal.boundary, /recalculation unavailable/);
+  assert.ok(!JSON.stringify(minimal).includes(fields.assumptions));
+  const { payload } = await createReviewerCopy({ fields,
+    disclose: ['quantity', 'reference', 'fee', 'assumptions', 'extraGas', 'exitRate'] });
+  assert.match(payload.boundary, /can recalculate/);
+  assert.deepEqual(payload.disclosedFields.slice(-3).map(f => f.value), [fields.assumptions, '59', '102']);
+  assert.ok((await verifyReviewerCopy(payload, payload.root)).valid);
+});
+
 test('T54: identical public fields with different random salts produce different Merkle roots', async () => {
   const fields = {
-    route: 'BNB Chain (56) · ppUSDT to BNB',
+    ...reviewerModel, route: 'BNB Chain (56) · ppUSDT to BNB',
     block: '140008501 · 0xa3e5',
     reference: 'id=2',
     quantity: '10000000000000000000',
@@ -693,7 +744,7 @@ test('T54: identical public fields with different random salts produce different
 
 test('T55: tampering any disclosed field causes offline Merkle path verification to fail', async () => {
   const fields = {
-    route: 'BNB Chain (56) · ppUSDT to BNB',
+    ...reviewerModel, route: 'BNB Chain (56) · ppUSDT to BNB',
     block: '140008501 · 0xa3e5',
     reference: 'id=2',
     quantity: '10000000000000000000',
@@ -713,7 +764,7 @@ test('T55: tampering any disclosed field causes offline Merkle path verification
 
 test('T56: exported reviewer copy contains zero unselected values, salts, proofs, or keys', async () => {
   const fields = {
-    route: 'BNB Chain (56) · ppUSDT to BNB',
+    ...reviewerModel, route: 'BNB Chain (56) · ppUSDT to BNB',
     block: '140008501 · 0xa3e5',
     reference: 'id=2-secret-ref',
     quantity: '10000000000000000000',
@@ -822,7 +873,7 @@ test('R01 (Finding 01): SessionLifecycle wipeGen/opId & createReviewerCopy abort
     () =>
       createReviewerCopy({
         fields: {
-          route: 'r',
+          ...reviewerModel, route: 'r',
           block: 'b',
           reference: 'ref',
           quantity: '10',
@@ -926,7 +977,7 @@ test('R03 (Finding 03): abort during delayed response.json aborts internal signa
 
 test('R04 (Finding 04): slip preview, inference warnings, and disclosed fields share one selected list', () => {
   const fields = {
-    route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
+    ...reviewerModel, route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
     block: '140008501 · 0xa3e5',
     reference: 'id=2 · 2026-09-04T19:24:03.000Z · rate=1000011092667063436',
     quantity: '10000000000000000000',
@@ -1324,7 +1375,7 @@ test('R07 (Finding 07): buildable circuit source layout, GPL-3.0-or-later upstre
 
 test('R09 (Finding 09): offline verifier strictly validates sibling side/parity, uniqueness, types, units, count, and keys', async () => {
   const fields = {
-    route: 'BNB Chain (56) · ppUSDT to BNB',
+    ...reviewerModel, route: 'BNB Chain (56) · ppUSDT to BNB',
     block: '140008501 · 0xa3e5',
     reference: 'id=2',
     quantity: '10000000000000000000',
@@ -1348,7 +1399,7 @@ test('R09 (Finding 09): offline verifier strictly validates sibling side/parity,
   // 3. Duplicate disclosed field
   const dupField = structuredClone(payload);
   (dupField.disclosedFields as unknown[]).push(structuredClone(payload.disclosedFields[0]!));
-  (dupField as { omittedFieldCount: number }).omittedFieldCount = 4;
+  (dupField as { omittedFieldCount: number }).omittedFieldCount = 7;
   assert.equal((await verifyReviewerCopy(dupField, payload.root)).valid, false);
 
   // 4. Unexpected extra top-level key
@@ -1492,7 +1543,7 @@ test('R2-B (Finding B): slip formats 18-decimal human units separately from atom
   assert.equal(formatTrimmedExactUnits(0n, 18), '0');
 
   const fields = {
-    route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
+    ...reviewerModel, route: 'BNB Chain (56) · ppUSDT to BNB (pre-swap USDT)',
     block: `140008501 · ${REPLAY_SNAPSHOT.blockHash}`,
     reference: 'id=2 · 2026-09-04T19:24:03.000Z · rate=1000011092667063436',
     quantity: '100000000000000000000',

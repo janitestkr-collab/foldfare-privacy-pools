@@ -1,30 +1,30 @@
-# Foldfare · local exit planner
+# Foldfare v2.1 · local exit planner
 
-**Can my ppUSDT gains cover the relay estimate and swap buffer before BNB conversion?**
+**How much more gas can I pay before my ppUSDT exit falls short?**
 
-The custom planner runs from this source tree. The hosted app, video, screenshots and deployed-origin measurements below describe v1.
+[Open Foldfare](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev) · BNB Privacy Hackathon · Privacy Pools v2 · Private Payments, Swaps, and Yield
 
-- **v1 live app**: https://foldfare.quiet-ledger-27a12e8884b5.workers.dev (Cloudflare Workers Static Assets, Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, commit `5703348`)
-- **80s live demo**: https://youtu.be/C4EiRdWHVRw (1080p60 CFR, captured strictly from the live app)
-- **Track**: BNB Privacy Hackathon — Privacy Pools v2 (`Private Payments, Swaps, and Yield`)
+This walkthrough covers the v2.1 source. Run it locally for the exact revision. The [earlier 80-second demo](https://youtu.be/C4EiRdWHVRw) and archived deployment checks below show v1.
 
-![Foldfare showing 10 ppUSDT short 0.0254 USDT after unfolding the 30 bp swap buffer](docs/evidence/desktop-1440-10-short.png)
+## One exit decision
 
-Foldfare estimates the pre-swap USDT value of a **Privacy Pools v2** exit on BNB Chain (56). Try 10 or 100 ppUSDT, or enter 1–100,000 shares with up to 18 decimals. Pick a UTC entry day through the snapshot day. The planner shows days held, net proceeds, drag as a percentage of gross redemption and the first balance that covers costs. Expand **Compare balances** to compare 10, 50, 100, 500 and your input under the same assumptions.
+1. **Enter 42.5 ppUSDT** in the Dec 18 replay, with Sep 4 as the entry date. At block `140008501`, the model leaves **+0.0780 USDT** for additional costs before the BNB swap. The break-even estimate is **17.9879 ppUSDT**. Expand **Exact break-even** for `17.987903699891294711`. The underlined number applies that exact balance. **Undo** restores 42.5.
+2. **Set Extra gas to 0.08 USDT**. The model now falls **0.0020 USDT short**. Enter only costs paid separately from the relay fee. These are rounded estimates.
+3. **Compare the public quotes**. Refresh public data to fetch 10 and 100 ppUSDT together. Check the block and timestamp in **SDK quoteWithdraw**. For each size the SDK redeems the shares left after its own indicative relay fee and a 30 bp buffer. The model column uses one flat fee. Both columns show pre-BNB-swap USDT before extra gas. Expand the exact quotes to see gross redemption, fees and post-buffer values. A failed refresh cannot make the replay or an older snapshot current. No quote is requested for 42.5.
+4. **Use your own numbers locally**. A custom relay fee in ppUSDT replaces the higher of the two public estimates. An actual entry cost in USDT replaces the date-based principal. Both overrides stay fixed across **Compare balances** and break-even. Clear an override to restore its estimate. Changing the plan clears prior proof results.
 
-### Where the estimate comes from
+## Reproduce the result
 
-For balance Q, entry rate E and snapshot rate R in USDT/share, net USDT is `Q × R × 0.997 − F × R − G`. F is the larger of the two public relay fees in shares, held constant across balances. G is optional **additional** gas in USDT, default zero. Only include separately paid costs. The 30 bp buffer is a planning allowance. Actual fees, execution and swap output can differ.
+Use token units. For balance Q, exit rate R (USDT per share), relay fee F (shares) and extra gas G (USDT), net proceeds are `(0.997 × Q − F) × R − G`. Subtract the entry principal once to obtain the remaining headroom. A negative result is the shortfall. The SDK uses a whole atomic-share buffer rounded down. The model retains the full fraction until the final calculation.
 
-Break-even is `(F × R + G) / (0.997 × R − E)`, rounded **up** to one atomic share. A nonpositive denominator means no crossing with positive costs. The planner uses bigint arithmetic, compares before display rounding and rounds negative dust down. Rates between available UTC dates are linearly interpolated to the snapshot rate, with no extrapolation. Neither these rates nor the scaled redemption amounts are personalized router quotes. The 10-share minimum applies to new deposits.
+With entry rate E, principal is `Q × E` and break-even is `(F × R + G) / (0.997 × R − E)`. A nonpositive denominator gives no upward crossing. With a fixed entry total C, break-even is `(F × R + G + C) / (0.997 × R)`. Round the threshold up to an atomic share and the signed profit down to an atomic USDT. The planner accepts 1–100,000 ppUSDT with up to 18 decimals. Between observed UTC dates it shows both bounds and interpolates linearly without extrapolation. The 10-share minimum applies to new deposits.
 
-Try the Sep 4 replay with zero extra gas. Select the underlined **17.987903699891294711** threshold to apply the first covered balance. **Undo** restores your previous input. Changing the plan clears prior proof results.
+**Reviewer copy** defaults to route and block only. For independent profit calculation, opt into quantity, reference, relay fee, calculation assumptions, extra gas and exit rate. Assumptions include any actual entry total. Add delta to compare the result. Divide atomic quantities and rates by `10^18` before using the formula. The offline verifier checks disclosed fields against the shared root. Missing inputs leave profit recalculation unavailable. **Save private JSON** includes all plan inputs and any completed checks. Keep that file private.
 
-### Check this amount
+## Separate example deposit check
 
 1. Generate a fresh example commitment and Groth16 deposit proof for Q with `@0xbow/privacy-pools-v2-sdk@1.1.0`. The browser verifies the proof and repeats with Q increased by one atomic unit. The proof binds the example note amount only. Dates, fees and exit math remain unsigned.
 2. Optionally read the live verifier. The amount is a **public signal**, so sending your proof via RPC would reveal it. Only a separate, fixed 10-share test vector and its +1 control go to `eth_call`. The browser resolves the verifier and reads its runtime bytecode with `eth_getCode` at the same block. A local EthereumJS EVM executes that code against your exact proof and +1 control. This stateless replay depends on the public RPC's response. The RPC sees your IP.
-3. **Save private JSON** includes your balance, date, model inputs, results and any completed checks, without secrets or proof bytes. Keep it private. For selective sharing use **Reviewer copy** instead.
 
 No wallet connection, no signing, no approval transactions, and no broadcast transactions are performed.
 
@@ -51,7 +51,7 @@ npm run smoke:live
 npm run e2e:cdp
 ```
 
-### Deployed-Origin Verification (`2026-12-18`)
+### Archived v1 deployed-origin verification (`2026-12-18`)
 
 Verified on `https://foldfare.quiet-ledger-27a12e8884b5.workers.dev` (Version `076779ed-1d5b-4eff-a2cd-a820b4ab6b44`, built from audited commit `5703348faed46d45dd9c8d704a93c34f76b81e96`):
 - **Headers (13 routes)**: `/` `200` (single CSP + single `Cache-Control: no-store`, `no-referrer`, `nosniff`, `Permissions-Policy`), `/index.html` `307→/`, `/circuits/deposit/deposit.wasm` `200 application/wasm`, `/circuits/deposit/corresponding-source.tar.gz` `200 application/gzip`, `/circuits/deposit/THIRD-PARTY-LICENSES.txt` `200 text/plain; charset=utf-8`, `/circuits/deposit/LICENSE` & `PIN.md` & `THIRD-PARTY-NOTICES.md` & `groth16_pkey.zkey` & `groth16_vkey.json` `200`, `/_headers` & unknown path `404`.
@@ -62,7 +62,7 @@ Verified on `https://foldfare.quiet-ledger-27a12e8884b5.workers.dev` (Version `0
 - **Instant offline replay**: Opens immediately on the pinned BNB Chain block `140008501` (`2026-12-18T05:23:09Z`) and `Sep 4` public rate observation (`id 2`), comparing `10 ppUSDT` (`Short 0.0254 USDT`) against `100 ppUSDT` (`Covered by 0.2610 USDT`) after the indicative relay estimate and SDK 30 bp swap buffer.
 - **Public data refresh**: Discloses origin and fixed endpoints first, fetches both `10` and `100 ppUSDT` uncommitted quotes (`commit: false`) together so user selection is not isolated, pins a single block tag with before/after block-hash parity, reads `PoolVault.depositVerifier()` dynamically, and enforces a 60-second freshness window.
 - **Groth16 deposit proof Worker**: Runs `@0xbow/privacy-pools-v2-sdk` `Groth16Prover`, `ProofService` (no logger injected), and `formatForChain` in a same-origin Web Worker with `singleThread: true` after verifying SHA-256 hashes of `deposit.wasm`, `groth16_pkey.zkey`, and raw `groth16_vkey.json` bytes at runtime.
-- **Selective disclosure (`Reviewer copy`)**: Builds a salted SHA-256 8-leaf Merkle tree disclosing `route` and `block` by default (omitting share amount, fee, buffer, delta, unselected salts, and Groth16 proofs) with an offline root/path verifier.
+- **Selective disclosure (`Reviewer copy`)**: Builds a salted SHA-256 16-leaf Merkle tree (v2 format, with v1 verification support) disclosing `route` and `block` by default (omitting share amount, fee, buffer, delta, unselected salts, and Groth16 proofs) with an offline root/path verifier.
 - **Session wipe (`Clear`, `pagehide`, 5-min idle, BFCache `pageshow`)**: Increments the generation lock, aborts in-flight requests, terminates the Web Worker, zeroes tracked `Uint8Array` buffers, revokes object URLs, and clears DOM outputs and inputs with zero browser storage or cookies.
 
 ## Pinned Circuit Artifacts (`public/circuits/deposit/`)

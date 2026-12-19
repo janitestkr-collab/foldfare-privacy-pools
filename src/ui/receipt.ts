@@ -1,9 +1,10 @@
+import type { Overrides } from '../domain/planner.ts';
 import type { ComparisonResult } from '../domain/comparison.ts';
 import type { PublicDataSnapshot, RateObservation } from '../domain/constants.ts';
 import { formatDisplayUnits } from '../domain/decimal.ts';
 import type { SnapshotPresentation } from '../domain/guards.ts';
 import {
-  buildReviewerSlipPreview,
+  buildReviewerSlipPreview, profitNotice,
   type DisclosableFieldKey,
   type ReviewerAllFields,
 } from '../domain/reviewer-copy.ts';
@@ -12,6 +13,7 @@ export interface ReceiptViewModel {
   readonly snapshot: PublicDataSnapshot;
   readonly shareAmount: string;
   readonly gasUsdt: bigint;
+  readonly overrides: Overrides;
   readonly observation: RateObservation;
   readonly comparison: ComparisonResult;
   readonly presentation: SnapshotPresentation;
@@ -253,7 +255,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
           : 'is-even'
     }`;
     refs.verdictHeading.textContent = vm.comparison.headlineVerdict;
-    refs.causeLine.textContent = vm.comparison.causeLine + (vm.gasUsdt ? ' + extra gas' : '');
+    refs.causeLine.textContent = (vm.overrides.relayFeeShares === undefined ? vm.comparison.causeLine : 'After custom relay fee and 30 bp buffer') + (vm.gasUsdt ? ' + extra gas' : '');
 
     if (vm.presentation.status === 'expired') {
       refs.scenarioNote.hidden = false;
@@ -272,7 +274,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
     } else {
       const items: readonly { readonly label: string; readonly value: string }[] = [
         {
-          label: `Entry estimate (${vm.observation.shortDate})`,
+          label: vm.overrides.entryCostUsdt !== undefined ? 'Actual entry cost' : `Entry estimate (${vm.observation.shortDate})`,
           value: `${formatDisplayUnits(vm.comparison.referenceValueUsdt, 18, 4)} USDT`,
         },
         {
@@ -280,7 +282,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
           value: `${formatDisplayUnits(vm.comparison.grossWithdrawUsdt, 18, 4)} USDT`,
         },
         {
-          label: 'After relay estimate',
+          label: vm.overrides.relayFeeShares === undefined ? 'After relay estimate' : 'After custom relay fee',
           value: `${formatDisplayUnits(vm.comparison.afterRelayUsdt, 18, 4)} USDT`,
         },
         {
@@ -358,7 +360,7 @@ export function renderReceipt(mount: HTMLElement, vm: ReceiptViewModel): void {
         el(
           'p',
           preview.includesNumeric ? 'slip-excluded is-warning' : 'slip-excluded',
-          preview.excludedNote
+          preview.excludedNote + ' ' + profitNotice(preview.selectedFields)
         )
       );
     }

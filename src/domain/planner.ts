@@ -14,7 +14,7 @@ export function parseBalance(raw: string): bigint {
 }
 
 // UTC calendar dates, using the last available observation on each day.
-export function entryRate(s: PublicDataSnapshot, date: string): RateObservation {
+export function entryRate(s: PublicDataSnapshot, date: string): RateObservation & { bounds?: readonly [string, string] } {
   const anchors = s.rateHistory ?? s.observations;
   const end = day(s.blockTimestamp);
   const byDay = new Map(anchors.map(o => [day(o.timestamp), o]));
@@ -31,32 +31,40 @@ export function entryRate(s: PublicDataSnapshot, date: string): RateObservation 
   const b = byDay.get(dates[i]!)!;
   const span = BigInt(daysBetween(a.timestamp, b.timestamp));
   const elapsed = BigInt(daysBetween(a.timestamp, date));
-  return { ...a, id: -2, shortDate: date, timestamp: date, blockNumber: 0n,
+  return { ...a, bounds: [day(a.timestamp), day(b.timestamp)], id: -2, shortDate: date, timestamp: date, blockNumber: 0n,
     exchangeRate: (a.exchangeRate * (span - elapsed) + b.exchangeRate * elapsed) / span };
 }
 
-export function planExit(s: PublicDataSnapshot, entry: RateObservation, shares: bigint, gasUsdt: bigint) {
+export interface Overrides {
+  relayFeeShares?: bigint;
+  entryCostUsdt?: bigint;
+}
+
+export function planExit(s: PublicDataSnapshot, entry: RateObservation, shares: bigint, gasUsdt: bigint,
+  { relayFeeShares, entryCostUsdt }: Overrides = {}) {
   // Same flat relay assumption for every row, including the selected balance.
-  const fee = s.quotes[10].relayFeeShares > s.quotes[100].relayFeeShares
-    ? s.quotes[10].relayFeeShares : s.quotes[100].relayFeeShares;
+  const fee = relayFeeShares ?? (s.quotes[10].relayFeeShares > s.quotes[100].relayFeeShares
+    ? s.quotes[10].relayFeeShares : s.quotes[100].relayFeeShares);
   const rate = s.currentExchangeRate;
   const scale = UNIT * BPS;
   const fixed = (fee * rate + gasUsdt * UNIT) * BPS;
-  const slope = (rate - entry.exchangeRate) * BPS - rate * SWAP_BUFFER_BPS;
-  const threshold = slope > 0n ? (fixed + slope - 1n) / slope : null;
+  // A supplied total stays fixed across balances and never reduces the exit payout.
+  const principal = fixed + (entryCostUsdt ?? 0n) * scale;
+  const slope = (rate - (entryCostUsdt === undefined ? entry.exchangeRate : 0n)) * BPS - rate * SWAP_BUFFER_BPS;
+  const threshold = slope > 0n ? (principal + slope - 1n) / slope : null;
   const gross = shares * rate;
   const costs = fixed + gross * SWAP_BUFFER_BPS;
-  const spread = shares * slope - fixed;
+  const spread = shares * slope - principal;
   // Round losses away from zero so a sub-atom shortfall never reads as covered.
   const delta = spread < 0n ? -((-spread + scale - 1n) / scale) : spread / scale;
   const comparison = evaluateComparison({
-    quantityShares: shares, referenceRate: entry.exchangeRate,
+    quantityShares: shares, referenceRate: entry.exchangeRate, entryCostUsdt,
     grossWithdrawUsdt: gross / UNIT, quoteUnderlyingNeeded: gross / UNIT,
     relayFeeShares: fee, maxRelayFeeShares: s.maxRelayFeeShares,
     afterRelayUsdt: (shares - fee) * rate / UNIT,
     afterBufferUsdt: (gross * BPS - costs) / scale,
     modeledDeltaUsdt: delta, mode: 'scenario',
   });
-  return { comparison, threshold, gasUsdt,
+  return { comparison, threshold, gasUsdt, headroomUsdt: delta,
     dragBps: (costs * BPS + gross * BPS / 2n) / (gross * BPS) };
 }

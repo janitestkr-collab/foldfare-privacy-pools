@@ -7,7 +7,7 @@ import { dirname, extname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const DIST_DIR = resolve(process.cwd(), 'dist');
-const EVIDENCE_DIR = resolve(process.cwd(), 'docs/evidence');
+const EVIDENCE_DIR = resolve(process.env.FOLDFARE_EVIDENCE_DIR || 'docs/evidence');
 const CHROME_CANDIDATES = [
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
@@ -460,12 +460,18 @@ async function main() {
     // 6. Real Same-Origin Worker Groth16 Proof + Live BNB Chain Verifier true / value+1 false + Finding 08 & 12
     const custom = '42.123456789012345678';
     const atomic = custom.replace('.', '');
+    const fee = '0.067890123456789012';
+    const cost = '42.099988877766655544';
+    assert.equal(await cdp.eval("document.getElementById('threshold').textContent"), '17.9879');
+    assert.equal(await cdp.eval("document.getElementById('exact-threshold').textContent"), '17.987903699891294711 ppUSDT');
+    assert.equal(await cdp.eval("document.querySelectorAll('#quote-rows tr').length"), 2);
     await cdp.eval(`(() => {
-      for (const [id, value] of [['balance','${custom}'],['entry','2026-09-11'],['gas','0.01']]) {
+      for (const [id, value] of [['balance','${custom}'],['entry','2026-09-11'],['gas','0.01'],['relay-fee','${fee}'],['entry-cost','${cost}']]) {
         const input = document.getElementById(id);
         input.value = value;
         input.dispatchEvent(new Event('input'));
       }
+      document.getElementById('overrides').open = true;
       document.getElementById('sensitivity').open = true;
       document.getElementById('open-proof').click();
     })()`);
@@ -519,7 +525,11 @@ async function main() {
     assert.deepEqual(proofs.map(c => BigInt('0x' + c.params[0].data.slice(-128,-64))).sort(),
       [10n ** 19n, 10n ** 19n + 1n]);
     assert.ok(calls.some(c => c.method === 'eth_getCode'));
-    assert.ok(!JSON.stringify(external).includes(BigInt(atomic).toString(16)));
+    for (const input of [custom, fee, cost]) {
+      const units = BigInt(input.replace('.', ''));
+      for (const value of [input, units.toString(), units.toString(16)]) assert.ok(!JSON.stringify(external).includes(value));
+    }
+    console.log('No custom balance, fee or entry cost in outbound requests');
     const summary = await cdp.eval(`(async () => {
       const click = HTMLAnchorElement.prototype.click;
       const create = URL.createObjectURL;
@@ -532,6 +542,8 @@ async function main() {
       } finally { HTMLAnchorElement.prototype.click = click; URL.createObjectURL = create; }
     })()`);
     assert.equal(summary.ppUSDT, custom);
+    assert.equal(summary.actualEntryCostUsdt, cost);
+    assert.equal(summary.relayPpUSDT, fee);
     assert.equal(summary.localSampleDeposit.valueAtomic, atomic);
     assert.equal(summary.verifier.localReplay.plusOneAccepted, false);
     console.log(verifierText);
@@ -595,7 +607,7 @@ async function main() {
     })()`);
     await waitForCondition(
       cdp,
-      `Boolean(document.getElementById('textarea-reviewer-json')?.value?.includes('foldfare.reviewer-copy.v1'))`,
+      `Boolean(document.getElementById('textarea-reviewer-json')?.value?.includes('foldfare.reviewer-copy.v2'))`,
       5_000
     );
     await cdp.eval(`document.getElementById('btn-verify-reviewer-json').click()`);
@@ -699,7 +711,7 @@ async function main() {
 
       document.getElementById('btn-save-reviewer-copy').click();
       for (let i = 0; i < 40; i++) {
-        if (document.getElementById('textarea-reviewer-json')?.value?.includes('foldfare.reviewer-copy.v1')) break;
+        if (document.getElementById('textarea-reviewer-json')?.value?.includes('foldfare.reviewer-copy.v2')) break;
         await new Promise((r) => setTimeout(r, 50));
       }
       const savedJson = document.getElementById('textarea-reviewer-json').value;
@@ -819,7 +831,7 @@ async function main() {
     assert.match(findingCCheck.header, /Dec 18 replay/, 'Late refresh must keep Dec 18 replay header (Finding C)');
     assert.equal(findingCCheck.refreshStatusBlocks, 0, 'Reset must keep refresh status empty (Finding C)');
 
-    // 9. Finding A + T58: 100 -> Oct 16 (id 3995) -> Reviewer slip -> all 7 fields -> mid-proof Clear + BFCache pageshow(persisted=true)
+    // 9. Finding A + T58: 100 -> Oct 16 (id 3995) -> Reviewer slip -> all 10 fields -> mid-proof Clear + BFCache pageshow(persisted=true)
     await cdp.eval(`(() => {
       document.getElementById('btn-primary-compare').click(); // -> 100
       const dateSel = document.getElementById('select-reference-date');
@@ -830,7 +842,7 @@ async function main() {
       }
       document.getElementById('btn-toggle-slip').click(); // open slip
       document.getElementById('drawer-reviewer').open = true;
-      for (const k of ['route', 'block', 'reference', 'quantity', 'fee', 'buffer', 'delta']) {
+      for (const k of ['route', 'block', 'reference', 'quantity', 'fee', 'buffer', 'delta', 'assumptions', 'extraGas', 'exitRate']) {
         const chk = document.getElementById('chk-disclose-' + k);
         if (chk && !chk.checked) {
           chk.checked = true;
@@ -861,7 +873,7 @@ async function main() {
     assert.equal(postClearSlip.has3995InSlipOrHidden, false, 'Zero residual id 3995 in hidden panels after Clear (Finding A)');
     assert.equal(postClearSlip.has100AtomicInDom, false, 'Zero residual 100 ppUSDT atomic value in DOM after Clear (Finding A)');
 
-    // Re-open slip with 7 fields, close via toggle -> childElementCount === 0, then reopen and dispatch BFCache pagehide/pageshow(persisted=true)
+    // Re-open slip with 10 fields, close via toggle -> childElementCount === 0, then reopen and dispatch BFCache pagehide/pageshow(persisted=true)
     await cdp.eval(`(() => {
       document.getElementById('btn-primary-compare').click();
       document.getElementById('btn-toggle-slip').click();
