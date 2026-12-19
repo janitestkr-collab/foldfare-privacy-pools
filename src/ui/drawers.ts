@@ -107,9 +107,9 @@ function buildDrawer(
   details.open = open;
 
   const summary = el('summary', 'tool-summary');
-  summary.appendChild(chevronSvg());
   summary.appendChild(el('span', undefined, title));
   summary.appendChild(el('span', 'summary-hint', hint));
+  summary.appendChild(chevronSvg());
   details.appendChild(summary);
 
   const body = el('div', 'drawer-body');

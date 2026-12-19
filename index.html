@@ -17,12 +17,12 @@
 
     <header class="site-header">
       <div class="header-inner">
-        <a class="wordmark" href="#hero-heading">Foldfare</a>
+        <a class="wordmark" href="#hero-heading"><img src="./favicon.svg" width="32" height="32" alt="" />Foldfare</a>
         <div class="header-meta">
           <p id="header-context" class="meta-primary" role="status">
             Sep 4 reference · Dec 18 replay
           </p>
-          <p id="header-boundary" class="meta-secondary">Local plan · No funds move</p>
+          <p id="header-boundary" class="meta-secondary"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 1 1 8 0v3M12 14v3"/></svg>Local plan · No funds move</p>
           <button
             id="btn-clear-header"
             type="button"
@@ -42,91 +42,102 @@
         </h1>
 
         <div class="plan-layout">
-        <section class="planner" aria-label="Local exit planner">
-          <div class="plan-line">
-            <label for="balance">Balance · ppUSDT</label>
-            <div>
-              <button class="quiet-btn" type="button" data-preset="10">10</button>
-              <button class="quiet-btn" type="button" data-preset="100">100</button>
+          <section class="planner" aria-label="Local exit planner">
+            <div class="plan-inputs">
+              <div class="plan-line">
+                <label for="balance">Balance</label>
+                <div class="presets" role="group" aria-label="Preset balances in ppUSDT">
+                  <button class="quiet-btn" type="button" data-preset="10">10</button>
+                  <button class="quiet-btn" type="button" data-preset="100">100</button>
+                </div>
+              </div>
+              <div class="balance-field">
+                <input id="balance" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" aria-describedby="balance-unit plan-error" />
+                <span id="balance-unit">ppUSDT</span>
+              </div>
+              <div class="cost-fields">
+                <div class="plan-line">
+                  <label for="entry">Entry date · UTC</label>
+                  <input id="entry" type="date" autocomplete="off" />
+                </div>
+                <div class="plan-line">
+                  <label for="gas">Extra gas · USDT</label>
+                  <input id="gas" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
+                </div>
+              </div>
+              <details id="overrides">
+                <summary>Use my relay fee or entry cost</summary>
+                <div class="plan-line">
+                  <label for="relay-fee">Custom relay fee · ppUSDT</label>
+                  <input id="relay-fee" placeholder="Estimated" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
+                </div>
+                <div class="plan-line">
+                  <label for="entry-cost">Actual entry cost · USDT</label>
+                  <input id="entry-cost" placeholder="By date" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
+                </div>
+                <p class="plan-note">Optional totals replace estimates across all balances. Clear either field to restore its estimate.</p>
+              </details>
+              <p id="plan-error" role="alert"></p>
+            </div>
+            <div id="plan-results">
+              <p id="basis"></p>
+              <div class="plan-line"><strong>Break-even · ppUSDT</strong><button id="threshold" type="button"></button></div>
+              <div class="gauge"><progress id="coverage" aria-label="Progress to break-even" max="10000"></progress></div>
+              <div class="plan-line"><span>Extra-cost headroom</span><strong id="headroom" aria-live="polite"></strong></div>
+              <div class="plan-line"><span>Net exit estimate</span><strong id="payout"></strong></div>
+              <div class="plan-line"><span>Cost drag · % of gross</span><strong id="drag"></strong></div>
+              <details id="precision"><summary>Exact break-even</summary><span id="exact-threshold"></span></details>
+              <section id="public-quotes" aria-label="Public quote comparison">
+                <h2>SDK quoteWithdraw · pre-BNB swap</h2>
+                <p class="plan-note" id="quote-source"></p>
+                <table><thead><tr><th>ppUSDT</th><th>Relay<br>ppUSDT</th><th>SDK<br>USDT</th><th>Model<br>USDT</th></tr></thead>
+                  <tbody id="quote-rows"></tbody>
+                </table>
+                <details><summary>Exact quotes and gross redemption</summary><div id="quote-detail"></div></details>
+              </section>
+              <details id="sensitivity">
+                <summary>Compare balances</summary>
+                <table><thead><tr><th>ppUSDT</th><th>Net USDT</th><th>Gain / loss</th></tr></thead>
+                  <tbody id="amount-rows"></tbody>
+                </table>
+              </details>
+              <p class="plan-note">Inputs stay local. The model uses the higher public relay fee unless replaced. Add only separately paid gas.</p>
+              <div class="plan-actions">
+                <button type="button" class="quiet-btn" id="open-proof">Check this amount</button>
+                <button type="button" class="quiet-btn" id="export-plan">Save private JSON</button>
+              </div>
+            </div>
+          </section>
+          <div class="receipt-column">
+            <div id="receipt-mount" class="receipt-mount"></div>
+
+            <div class="hero-actions">
+              <button id="btn-primary-compare" type="button" class="primary-cta">
+                Compare 100 shares
+              </button>
+
+              <p id="hero-footnote" class="hero-footnote">
+                Pre-swap USDT estimate only
+              </p>
+
+              <div class="quick-controls" role="group" aria-label="Comparison controls">
+                <div class="rate-field">
+                  <label for="select-reference-date" class="control-label">Rate samples</label>
+                  <select id="select-reference-date" class="date-select"></select>
+                </div>
+                <button id="btn-undo" type="button" class="quiet-btn" disabled>Undo</button>
+                <button id="btn-reset" type="button" class="quiet-btn" disabled>Reset</button>
+                <button
+                  id="btn-toggle-slip"
+                  type="button"
+                  class="quiet-btn"
+                  aria-pressed="false"
+                >
+                  Reviewer slip
+                </button>
+              </div>
             </div>
           </div>
-          <input id="balance" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" aria-describedby="plan-error" />
-          <div class="plan-line">
-            <label for="entry">Entry date · UTC</label>
-            <input id="entry" type="date" autocomplete="off" />
-          </div>
-          <div class="plan-line">
-            <label for="gas">Extra gas · USDT</label>
-            <input id="gas" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
-          </div>
-          <details id="overrides">
-            <summary>Use my relay fee or entry cost</summary>
-            <div class="plan-line">
-              <label for="relay-fee">Custom relay fee · ppUSDT</label>
-              <input id="relay-fee" placeholder="Estimated" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
-            </div>
-            <div class="plan-line">
-              <label for="entry-cost">Actual entry cost · USDT</label>
-              <input id="entry-cost" placeholder="By date" inputmode="decimal" autocomplete="off" maxlength="25" spellcheck="false" />
-            </div>
-            <p class="plan-note">Optional totals replace estimates across all balances. Clear either field to restore its estimate.</p>
-          </details>
-          <p id="plan-error" role="alert"></p>
-          <div id="plan-results">
-            <p id="basis"></p>
-            <div class="plan-line"><strong>Break-even · ppUSDT</strong><button id="threshold" type="button"></button></div>
-            <progress id="coverage" aria-label="Progress to break-even" max="10000"></progress>
-            <div class="plan-line"><span>Extra-cost headroom</span><strong id="headroom" aria-live="polite"></strong></div>
-            <details id="precision"><summary>Exact break-even</summary><span id="exact-threshold"></span></details>
-            <div class="plan-line"><span>Net exit estimate</span><strong id="payout"></strong></div>
-            <div class="plan-line"><span>Cost drag · % of gross</span><strong id="drag"></strong></div>
-            <section id="public-quotes" aria-label="Public quote comparison">
-              <strong>SDK quoteWithdraw · pre-BNB swap</strong>
-              <p class="plan-note" id="quote-source"></p>
-              <table><thead><tr><th>ppUSDT</th><th>Relay<br>ppUSDT</th><th>SDK<br>USDT</th><th>Model<br>USDT</th></tr></thead>
-                <tbody id="quote-rows"></tbody>
-              </table>
-              <details><summary>Exact quotes and gross redemption</summary><div id="quote-detail"></div></details>
-            </section>
-            <details id="sensitivity">
-              <summary>Compare balances</summary>
-              <table><thead><tr><th>ppUSDT</th><th>Net USDT</th><th>Gain / loss</th></tr></thead>
-                <tbody id="amount-rows"></tbody>
-              </table>
-            </details>
-            <p class="plan-note">Inputs stay local. The model uses the higher public relay fee unless replaced. Add only separately paid gas.</p>
-            <button type="button" class="quiet-btn" id="open-proof">Check this amount ↓</button>
-            <button type="button" class="quiet-btn" id="export-plan">Save private JSON</button>
-          </div>
-        </section>
-        <div class="receipt-column">
-        <div id="receipt-mount" class="receipt-mount"></div>
-
-        <div class="hero-actions">
-          <button id="btn-primary-compare" type="button" class="primary-cta">
-            Compare 100 shares
-          </button>
-
-          <p id="hero-footnote" class="hero-footnote">
-            Pre-swap USDT estimate only
-          </p>
-
-          <div class="quick-controls" role="group" aria-label="Comparison controls">
-            <label for="select-reference-date" class="control-label">Rate samples</label>
-            <select id="select-reference-date" class="date-select"></select>
-            <button id="btn-undo" type="button" class="quiet-btn" disabled>Undo</button>
-            <button id="btn-reset" type="button" class="quiet-btn" disabled>Reset</button>
-            <button
-              id="btn-toggle-slip"
-              type="button"
-              class="quiet-btn"
-              aria-pressed="false"
-            >
-              Reviewer slip
-            </button>
-          </div>
-        </div>
-        </div>
         </div>
       </section>
 

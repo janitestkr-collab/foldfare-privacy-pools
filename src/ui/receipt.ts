@@ -65,26 +65,9 @@ function createReceiptSkeleton(mount: HTMLElement, onToggleFold: () => void): Re
   const sheet = el('article', 'receipt-sheet is-folded');
   sheet.setAttribute('aria-label', 'Exit cost comparison receipt');
 
-  // Subtle diagonal crease overlay when opened
-  const creaseSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  creaseSvg.setAttribute('class', 'receipt-crease-overlay');
-  creaseSvg.setAttribute('viewBox', '0 0 440 340');
-  creaseSvg.setAttribute('preserveAspectRatio', 'none');
-  creaseSvg.setAttribute('aria-hidden', 'true');
-  const creaseLine = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-  creaseLine.setAttribute('x1', '0');
-  creaseLine.setAttribute('y1', '148');
-  creaseLine.setAttribute('x2', '440');
-  creaseLine.setAttribute('y2', '212');
-  creaseLine.setAttribute('stroke', 'rgba(14, 15, 12, 0.05)');
-  creaseLine.setAttribute('stroke-width', '1.5');
-  creaseSvg.appendChild(creaseLine);
-  sheet.appendChild(creaseSvg);
-
   const body = el('div', 'receipt-body');
 
   const shareLine = el('p', 'receipt-share-line');
-  body.appendChild(shareLine);
 
   const verdictRow = el('div', 'receipt-verdict-row');
   const verdictDot = el('span', 'verdict-mark');
@@ -94,7 +77,7 @@ function createReceiptSkeleton(mount: HTMLElement, onToggleFold: () => void): Re
   const verdictHeading = el('h2', 'receipt-verdict');
   verdictHeading.id = 'receipt-verdict-heading';
   verdictRow.appendChild(verdictHeading);
-  body.appendChild(verdictRow);
+  body.append(verdictRow, shareLine);
 
   const causeLine = el('p', 'receipt-cause');
   body.appendChild(causeLine);
@@ -125,37 +108,15 @@ function createReceiptSkeleton(mount: HTMLElement, onToggleFold: () => void): Re
   exactHint.hidden = true;
   body.appendChild(exactHint);
 
-  // Geometric SVG Dog-Ear Corner Toggle: kept mounted across toggles to preserve keyboard focus & transitions (Finding 11)
-  // Geometry (112x74) keeps "30 bp buffer" cleanly below and right of the diagonal crease.
+  // Keep the corner mounted so keyboard focus survives comparison updates.
   const foldBtn = el('button', 'fold-corner-btn');
   foldBtn.id = 'btn-fold-corner';
   foldBtn.type = 'button';
   foldBtn.setAttribute('aria-expanded', 'false');
 
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('class', 'fold-svg');
-  svg.setAttribute('viewBox', '0 0 112 74');
-  svg.setAttribute('aria-hidden', 'true');
-
-  const under = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-  under.setAttribute('class', 'fold-under-tri');
-  under.setAttribute('points', '112,0 112,74 10,74');
-  svg.appendChild(under);
-
-  const flap = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-  flap.setAttribute('class', 'fold-flap-tri');
-  flap.setAttribute('points', '112,0 38,14 10,74');
-  svg.appendChild(flap);
-
-  const crease = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-  crease.setAttribute('class', 'fold-crease-line');
-  crease.setAttribute('x1', '112');
-  crease.setAttribute('y1', '0');
-  crease.setAttribute('x2', '10');
-  crease.setAttribute('y2', '74');
-  svg.appendChild(crease);
-
-  foldBtn.appendChild(svg);
+  const flap = el('span', 'fold-flap-tri');
+  flap.setAttribute('aria-hidden', 'true');
+  foldBtn.appendChild(flap);
   foldBtn.appendChild(el('span', 'fold-corner-label', '30 bp buffer'));
   body.appendChild(foldBtn);
 

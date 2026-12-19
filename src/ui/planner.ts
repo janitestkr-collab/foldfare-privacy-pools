@@ -38,6 +38,9 @@ export function renderPlanner(s: PublicDataSnapshot, inputs: Inputs, sample: Rat
   if (gas.value !== inputs.extraGas) gas.value = inputs.extraGas;
   if (relayFee.value !== inputs.customFee) relayFee.value = inputs.customFee;
   if (entryCost.value !== inputs.actualCost) entryCost.value = inputs.actualCost;
+  for (const preset of document.querySelectorAll<HTMLButtonElement>('[data-preset]')) {
+    preset.setAttribute('aria-pressed', String(inputs.shareAmount === preset.dataset.preset));
+  }
   const error = byId('plan-error');
   const results = byId('plan-results');
   const rows = byId('amount-rows');
@@ -75,6 +78,7 @@ export function renderPlanner(s: PublicDataSnapshot, inputs: Inputs, sample: Rat
   target.disabled = threshold === null || threshold < UNIT || threshold > MAX_BALANCE;
   target.title = target.disabled ? '' : 'Try the exact break-even balance';
   const bar = byId('coverage') as HTMLProgressElement;
+  bar.parentElement!.classList.toggle('no-target', threshold === null);
   bar.value = threshold === null ? 0 : threshold === 0n ? 10000 : Number(shares * 10000n / threshold);
   byId('payout').textContent = comparison.afterBufferUsdt < 0n ? 'Costs exceed proceeds' : display(comparison.afterBufferUsdt) + ' USDT';
   byId('drag').textContent = display(dragBps, 2, 2) + '%';
@@ -87,6 +91,7 @@ export function renderPlanner(s: PublicDataSnapshot, inputs: Inputs, sample: Rat
     const quote = s.quotes[size];
     const model = planExit(s, observation, quote.shares, 0n, overrides).comparison;
     const tr = document.createElement('tr');
+    if (shares === quote.shares) tr.setAttribute('aria-current', 'true');
     for (const value of [String(size), display(quote.relayFeeShares), display(quote.afterBufferUsdt),
       model.ok ? display(model.afterBufferUsdt) : 'N/A']) {
       const td = document.createElement('td');
