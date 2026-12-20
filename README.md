@@ -4,7 +4,7 @@
 
 [Open Foldfare](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev) · BNB Privacy Hackathon · Privacy Pools v2 · Private Payments, Swaps, and Yield
 
-This walkthrough uses the [live planner](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev/) with the Dec 18 replay. The [original video](https://youtu.be/C4EiRdWHVRw) shows v1.
+This walkthrough uses the [live planner](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev/) with the Dec 18 replay. Watch the [v2.2 demo video (1:20, 1080p60)](https://youtu.be/qrNa0C-SetM).
 
 [![A 42.5 ppUSDT balance leaves 0.0780 USDT for extra gas. Break-even is 17.9879 ppUSDT. The table compares public SDK quotes with the model.](docs/evidence/desktop-1440-425-planner.png)](https://foldfare.quiet-ledger-27a12e8884b5.workers.dev/)
 
